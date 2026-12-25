@@ -1,49 +1,50 @@
 {
-  "Info": "启动流程：打开游戏，等待加载，并进入游戏主界面。",
-  "Start": {
-    "type": "task",
-    "next": [
-      "OpenApp"
-    ]
-  },
-  "OpenApp": {
-    "Info": "点击桌面上的游戏图标，开始启动应用。",
-    "action": "click",
-    "recognization": "TemplateMatch",
-    "template": "resource/images/app.png",
-    "afterDelay": 16,
-    "next": [
-      "RandomClickAfterLaunch"
-    ]
-  },
-  "RandomClickAfterLaunch": {
-    "Info": "应用启动后随机点击空白区域，跳过可能的启动遮罩。",
-    "action": "click",
-    "recognization": "DirectHint",
-    "random": true,
-    "x1": 320,
-    "y1": 180,
-    "x2": 960,
-    "y2": 540,
-    "afterDelay": 3,
-    "next": [
-      "ClickGameStart"
-    ]
-  },
-  "ClickGameStart": {
-    "Info": "识别“进入游戏”按钮并点击，进入主界面。",
-    "action": "click",
-    "recognization": "OCR",
-    "target": "进入游戏",
+  "schemaVersion": 2,
+  "name": "Start",
+  "description": "启动流程：打开应用、跳过启动遮罩并点击进入游戏。",
+  "entry": "open_app",
+  "defaults": {
+    "timeoutMs": 10000,
+    "intervalMs": 500,
     "ocrConfig": "config_chinese.txt",
-    "roi": {
-      "xRatio": 0,
-      "yRatio": 0.5,
-      "widthRatio": 1,
-      "heightRatio": 0.5
+    "baseWidth": 1280
+  },
+  "steps": {
+    "open_app": {
+      "description": "点击桌面上的应用图标",
+      "action": "click",
+      "recognizer": {
+        "type": "template",
+        "template": "resource/images/app.png",
+        "threshold": 0.89,
+        "method": "ccoeff_normed"
+      },
+      "afterDelayMs": 16000,
+      "next": ["dismiss_splash"]
     },
-    "beforeDelay": 1,
-    "afterDelay": 1,
-    "next": []
+    "dismiss_splash": {
+      "description": "随机点击空白区域跳过启动遮罩",
+      "action": "click",
+      "recognizer": {
+        "type": "direct",
+        "box": [0.25, 0.25, 0.75, 0.75],
+        "random": true
+      },
+      "afterDelayMs": 3000,
+      "next": ["enter_game"]
+    },
+    "enter_game": {
+      "description": "OCR 识别“进入游戏”并点击",
+      "action": "click",
+      "recognizer": {
+        "type": "ocr",
+        "text": "进入游戏",
+        "minScore": 0.5,
+        "roi": { "x": 0.0, "y": 0.5, "w": 1.0, "h": 0.5 }
+      },
+      "beforeDelayMs": 1000,
+      "afterDelayMs": 1000,
+      "next": []
+    }
   }
 }

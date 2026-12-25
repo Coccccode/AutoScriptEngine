@@ -1,0 +1,131 @@
+cmake_minimum_required(VERSION 3.16)
+project(AutoScriptEngine VERSION 2.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(ASE_BUILD_CLI "Build the standalone CLI runner" ON)
+option(ASE_BUILD_PYTHON "Build pybind11 Python extension when pybind11 is available" ON)
+option(ASE_BUILD_TESTS "Build C++ unit tests" ON)
+option(ASE_ENABLE_X11 "Enable X11 window capture/input backend on Linux" ON)
+
+# OpenCV (set OpenCV_DIR on Windows if not on PATH)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
+find_package(Threads REQUIRED)
+
+# Optional X11 + XTest on Linux/Ubuntu
+set(ASE_X11_ENABLED OFF)
+if(UNIX AND NOT APPLE AND ASE_ENABLE_X11)
+    find_package(X11)
+    if(X11_FOUND AND X11_XTest_FOUND)
+        set(ASE_X11_ENABLED ON)
+        message(STATUS "AutoScriptEngine: X11 + XTest backend enabled")
+    else()
+        message(STATUS "AutoScriptEngine: X11/XTest dev libraries not found; Linux builds with ADB backend only")
+    endif()
+endif()
+
+set(ASE_CORE_SOURCES
+    src/core/Types.cpp
+    src/core/Logger.cpp
+    src/core/Random.cpp
+    src/core/TaskControl.cpp
+    src/core/FrameCache.cpp
+    src/core/ExecutionContext.cpp
+    src/controller/AdbController.cpp
+    src/controller/CachedController.cpp
+    src/controller/CaptureService.cpp
+    src/controller/ControllerFactory.cpp
+    src/vision/Vision.cpp
+    src/ocr/PaddleOcrClient.cpp
+    src/engine/ActionRegistry.cpp
+    src/engine/BuiltinActions.cpp
+    src/engine/TaskEngine.cpp
+)
+
+if(WIN32)
+    list(APPEND ASE_CORE_SOURCES
+        src/controller/win/WindowsGraphicsCapture.cpp
+        src/controller/win/Win32WindowController.cpp
+    )
+elseif(ASE_X11_ENABLED)
+    list(APPEND ASE_CORE_SOURCES
+        src/controller/linux/X11WindowController.cpp
+    )
+endif()
+
+add_library(ase_core STATIC ${ASE_CORE_SOURCES})
+
+target_include_directories(ase_core
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party>
+        ${OpenCV_INCLUDE_DIRS}
+)
+
+target_link_libraries(ase_core
+    PUBLIC
+        ${OpenCV_LIBS}
+        Threads::Threads
+)
+
+if(WIN32)
+    target_compile_definitions(ase_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(ase_core PUBLIC user32 gdi32 d3d11 dxgi windowsapp ws2_32)
+    if(MSVC)
+        target_compile_options(ase_core PUBLIC /utf-8 /EHsc /W4)
+    endif()
+elseif(ASE_X11_ENABLED)
+    target_compile_definitions(ase_core PUBLIC ASE_HAS_X11=1)
+    target_include_directories(ase_core PRIVATE ${X11_INCLUDE_DIR})
+    target_link_libraries(ase_core PUBLIC ${X11_LIBRARIES} ${X11_XTest_LIB})
+endif()
+
+if(NOT MSVC)
+    target_compile_options(ase_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Standalone CLI
+if(ASE_BUILD_CLI)
+    add_executable(ase_cli src/cli/main.cpp)
+    target_link_libraries(ase_cli PRIVATE ase_core)
+endif()
+
+# Optional pybind11 extension module
+if(ASE_BUILD_PYTHON)
+    find_package(Python3 COMPONENTS Interpreter Development.Module QUIET)
+    if(Python3_FOUND)
+        execute_process(
+            COMMAND "${Python3_EXECUTABLE}" -c "import pybind11; print(pybind11.get_cmake_dir())"
+            OUTPUT_VARIABLE PYBIND11_CMAKE_DIR
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(PYBIND11_CMAKE_DIR)
+            list(APPEND CMAKE_PREFIX_PATH "${PYBIND11_CMAKE_DIR}")
+        endif()
+        find_package(pybind11 CONFIG QUIET)
+    endif()
+
+    if(Python3_FOUND AND pybind11_FOUND)
+        pybind11_add_module(autoscript_engine src/python/PyBridge.cpp)
+        target_link_libraries(autoscript_engine PRIVATE ase_core)
+        set_target_properties(autoscript_engine PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        message(STATUS "AutoScriptEngine: Building Python module 'autoscript_engine'")
+    else()
+        message(STATUS "AutoScriptEngine: Python3 development headers or pybind11 not found; skipping Python extension")
+    endif()
+endif()
+
+# Unit tests
+if(ASE_BUILD_TESTS)
+    enable_testing()
+    add_executable(ase_tests tests/test_engine.cpp)
+    target_link_libraries(ase_tests PRIVATE ase_core)
+    add_test(NAME ase_unit_tests COMMAND ase_tests)
+endif()

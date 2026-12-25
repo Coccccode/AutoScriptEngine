@@ -1,15 +1,23 @@
 {
-  "windowType": 2,
-  "controlType": 1,
-  "captureBackend": "wgc",
+  "instanceName": "Instance 1",
+  "controlMode": "adb",
+  "captureBackend": "auto",
   "windowName": "",
   "targetWindowName": "",
   "adbPath": "adb",
   "deviceSerial": "",
-  "screenshotIntervalMs": 1000,
-  "instanceName": "实例1",
   "device": null,
-  "taskFile": "",
-  "runTaskName": "JieJieKa",
-  "exePath": "D:\\github\\learnOpencv\\x64\\Debug\\learnOpencv.exe"
+  "ocr": {
+    "host": "127.0.0.1",
+    "port": 8888,
+    "executable": "",
+    "config": "config_chinese.txt",
+    "autoStart": true
+  },
+  "baseWidth": 1280,
+  "captureFps": 30,
+  "debugSaveScreenshots": false,
+  "artifactsDir": "artifacts",
+  "taskFile": "start.json",
+  "runTaskName": ""
 }

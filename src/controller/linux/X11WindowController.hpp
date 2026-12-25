@@ -1,0 +1,53 @@
+#pragma once
+
+#if defined(__linux__) && defined(ASE_HAS_X11)
+
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "ase/ControllerFactory.hpp"
+#include "ase/IController.hpp"
+#include "ase/Types.hpp"
+
+typedef struct _XDisplay Display;
+typedef unsigned long Window;
+
+namespace ase
+{
+
+class X11WindowController : public IController
+{
+public:
+	explicit X11WindowController(const InstanceConfig& config);
+	~X11WindowController() override;
+
+	X11WindowController(const X11WindowController&) = delete;
+	X11WindowController& operator=(const X11WindowController&) = delete;
+
+	std::string backendName() const override { return "x11"; }
+	bool isConnected() const override;
+
+	cv::Mat captureScreen() override;
+	void click(int x, int y) override;
+	void doubleClick(int x, int y) override;
+	void longClick(int x, int y, int durationMs = 1000) override;
+	void swipe(int x1, int y1, int x2, int y2, int durationMs = 300) override;
+	void drag(int x1, int y1, int x2, int y2, int durationMs = 500) override;
+	cv::Size screenSize() override;
+
+	static std::vector<WindowInfo> listWindows();
+
+private:
+	bool resolveWindowLocked();
+	bool clientToRootLocked(int x, int y, int& rootX, int& rootY) const;
+
+	InstanceConfig m_config;
+	mutable std::mutex m_mutex;
+	Display* m_display = nullptr;
+	Window m_window = 0;
+};
+
+} // namespace ase
+
+#endif // __linux__ && ASE_HAS_X11

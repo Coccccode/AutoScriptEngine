@@ -1,369 +1,197 @@
 {
-  "Info": "结界卡流程：进入阴阳寮，收集本区与跨区结界卡，筛选最高优先级卡片并进入结界。",
-  "JieJieKa": {
-    "type": "task",
-    "next": [
-      "ClickImageA"
-    ]
-  },
-  "ClickImageA": {
-    "Info": "点击阴阳寮入口图标。",
-    "action": "click",
-    "recognization": "TemplateMatch",
-    "template": "resource/images/jiejieka/yyl.png",
-    "threshold": 0.89,
-    "recognitionTimeoutMs": 10000,
-    "recognitionIntervalMs": 500,
-    "afterDelay": 1,
-    "next": [
-      "ClickIconB"
-    ]
-  },
-  "ClickIconB": {
-    "Info": "点击结界突破或结界卡功能入口。",
-    "action": "click",
-    "recognization": "TemplateMatch",
-    "template": "resource/images/jiejieka/jiejie.png",
-    "threshold": 0.89,
-    "recognitionTimeoutMs": 10000,
-    "recognitionIntervalMs": 500,
-    "afterDelay": 1,
-    "next": [
-      "ClickKoiPiece"
-    ]
-  },
-  "ClickKoiPiece": {
-    "Info": "识别“式神”相关入口并点击，进入可放置结界卡页面。",
-    "action": "click",
-    "recognization": "OCR",
-    "target": "式神",
+  "schemaVersion": 2,
+  "name": "JieJieKa",
+  "description": "结界卡流程（依赖 plugins/jiejieka 插件）：进入阴阳寮，扫描本区与跨区结界卡，择优进入结界。",
+  "entry": "enter_guild",
+  "defaults": {
+    "timeoutMs": 10000,
+    "intervalMs": 500,
     "ocrConfig": "config_chinese.txt",
-    "minScore": 0.5,
-    "recognitionTimeoutMs": 10000,
-    "recognitionIntervalMs": 500,
-    "afterDelay": 1,
-    "next": [
-      "ClickIconC"
+    "baseWidth": 1280
+  },
+  "vars": {
+    "tab_local_roi": { "x": 0.17, "y": 0.13, "w": 0.10, "h": 0.10 },
+    "tab_cross_roi": { "x": 0.26, "y": 0.13, "w": 0.10, "h": 0.10 },
+    "card_list_roi": { "x": 0.16, "y": 0.23, "w": 0.33, "h": 0.62 },
+    "card_scroll": {
+      "from": [0.325, 0.78],
+      "to": [0.325, 0.30],
+      "durationMs": 850,
+      "jitter": { "x": 18, "y": 22, "durationMs": 140 }
+    },
+    "card_candidates": [
+      { "name": "gouyu6", "template": "resource/images/jiejieka/gouyu6.png", "threshold": 0.95 },
+      { "name": "gouyu5", "template": "resource/images/jiejieka/gouyu5.png", "threshold": 0.95 },
+      { "name": "gouyu4", "template": "resource/images/jiejieka/gouyu4.png", "threshold": 0.95 },
+      { "name": "douyu6", "template": "resource/images/jiejieka/douyu6.png", "threshold": 0.95 },
+      { "name": "douyu5", "template": "resource/images/jiejieka/douyu5.png", "threshold": 0.95 },
+      { "name": "douyu4", "template": "resource/images/jiejieka/douyu4.png", "threshold": 0.95 },
+      { "name": "gouyu3", "template": "resource/images/jiejieka/gouyu3.png", "threshold": 0.95 },
+      { "name": "douyu2", "template": "resource/images/jiejieka/douyu2.png", "threshold": 0.95 }
     ]
   },
-  "ClickIconC": {
-    "Info": "点击添加或展开按钮，准备切换筛选区域。",
-    "action": "click",
-    "recognization": "TemplateMatch",
-    "template": "resource/images/jiejieka/plus.png",
-    "threshold": 0.89,
-    "recognitionTimeoutMs": 10000,
-    "recognitionIntervalMs": 500,
-    "afterDelay": 1,
-    "next": [
-      "ClickCrossRegionForTop"
-    ]
-  },
-  "ClickCrossRegionForTop": {
-    "Info": "先点一次“跨区”，确认顶部区域切换按钮可用。",
-    "action": "click",
-    "recognization": "OCR",
-    "target": "跨区",
-    "ocrConfig": "config_chinese.txt",
-    "minScore": 0.5,
-    "roi": {
-      "xRatio": 0.26,
-      "yRatio": 0.13,
-      "widthRatio": 0.1,
-      "heightRatio": 0.1
+  "steps": {
+    "enter_guild": {
+      "description": "点击阴阳寮入口图标",
+      "action": "click",
+      "recognizer": {
+        "type": "template",
+        "template": "resource/images/jiejieka/yyl.png",
+        "threshold": 0.89
+      },
+      "afterDelayMs": 1000,
+      "next": ["enter_realm"]
     },
-    "recognitionTimeoutMs": 10000,
-    "recognitionIntervalMs": 500,
-    "afterDelay": 1,
-    "next": [
-      "ClickLocalRegionForTop"
-    ]
-  },
-  "ClickLocalRegionForTop": {
-    "Info": "切换回“好友”区域，准备优先扫描本区结界卡。",
-    "action": "click",
-    "recognization": "OCR",
-    "target": "好友",
-    "ocrConfig": "config_chinese.txt",
-    "minScore": 0.5,
-    "roi": {
-      "xRatio": 0.17,
-      "yRatio": 0.13,
-      "widthRatio": 0.1,
-      "heightRatio": 0.1
+    "enter_realm": {
+      "description": "点击结界功能入口",
+      "action": "click",
+      "recognizer": {
+        "type": "template",
+        "template": "resource/images/jiejieka/jiejie.png",
+        "threshold": 0.89
+      },
+      "afterDelayMs": 1000,
+      "next": ["open_shikigami"]
     },
-    "recognitionTimeoutMs": 10000,
-    "recognitionIntervalMs": 500,
-    "afterDelay": 1,
-    "next": [
-      "CollectLocalCards"
-    ]
-  },
-  "CollectLocalCards": {
-    "Info": "开始扫描本区结界卡，按优先级记录可用卡片。",
-    "action": "collectPrioritySearch",
-    "group": "jiejieka",
-    "region": "local",
-    "clearExisting": true,
-    "threshold": 0.95,
-    "maxScrolls": 8,
-    "resetScrolls": 12,
-    "recognitionTimeoutMs": 36000,
-    "recognitionIntervalMs": 700,
-    "roi": {
-      "xRatio": 0.16,
-      "yRatio": 0.23,
-      "widthRatio": 0.33,
-      "heightRatio": 0.62
+    "open_shikigami": {
+      "description": "OCR 点击“式神”入口",
+      "action": "click",
+      "recognizer": {
+        "type": "ocr",
+        "text": "式神",
+        "minScore": 0.5
+      },
+      "afterDelayMs": 1000,
+      "next": ["click_plus"]
     },
-    "candidates": [
-      {
-        "name": "gouyu6",
-        "template": "resource/images/jiejieka/gouyu6.png",
-        "threshold": 0.95,
-        "matchType": 5
+    "click_plus": {
+      "description": "点击添加/展开按钮",
+      "action": "click",
+      "recognizer": {
+        "type": "template",
+        "template": "resource/images/jiejieka/plus.png",
+        "threshold": 0.89
       },
-      {
-        "name": "gouyu5",
-        "template": "resource/images/jiejieka/gouyu5.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "gouyu4",
-        "template": "resource/images/jiejieka/gouyu4.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "douyu6",
-        "template": "resource/images/jiejieka/douyu6.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "douyu5",
-        "template": "resource/images/jiejieka/douyu5.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "douyu4",
-        "template": "resource/images/jiejieka/douyu4.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "gouyu3",
-        "template": "resource/images/jiejieka/gouyu3.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "douyu2",
-        "template": "resource/images/jiejieka/douyu2.png",
-        "threshold": 0.95,
-        "matchType": 5
-      }
-    ],
-    "scroll": {
-      "x1Ratio": 0.325,
-      "y1Ratio": 0.78,
-      "x2Ratio": 0.325,
-      "y2Ratio": 0.3,
-      "duration": 850,
-      "jitterX": 18,
-      "jitterY": 22,
-      "durationJitter": 140
+      "afterDelayMs": 1000,
+      "next": ["reset_top_cross"]
     },
-    "resetAfterScan": false,
-    "stopOnStable": true,
-    "stopWhenNoNewMatchesAfterFirst": false,
-    "stopLowerPriorityOnMatch": true,
-    "stableDiffThreshold": 1.0,
-    "next": [
-      "ClickCrossRegion"
-    ],
-    "requireMatch": false,
-    "matchType": 5
-  },
-  "ClickCrossRegion": {
-    "Info": "切换到“跨区”区域，开始扫描跨区结界卡。",
-    "action": "click",
-    "recognization": "OCR",
-    "target": "跨区",
-    "ocrConfig": "config_chinese.txt",
-    "minScore": 0.5,
-    "roi": {
-      "xRatio": 0.26,
-      "yRatio": 0.13,
-      "widthRatio": 0.1,
-      "heightRatio": 0.1
-    },
-    "recognitionTimeoutMs": 10000,
-    "recognitionIntervalMs": 500,
-    "afterDelay": 1,
-    "next": [
-      "CollectCrossCards"
-    ]
-  },
-  "CollectCrossCards": {
-    "Info": "扫描跨区结界卡，并和本区记录一起比较优先级。",
-    "action": "collectPrioritySearch",
-    "group": "jiejieka",
-    "region": "cross",
-    "clearExisting": false,
-    "threshold": 0.95,
-    "maxScrolls": 8,
-    "resetScrolls": 12,
-    "recognitionTimeoutMs": 36000,
-    "recognitionIntervalMs": 700,
-    "roi": {
-      "xRatio": 0.16,
-      "yRatio": 0.23,
-      "widthRatio": 0.33,
-      "heightRatio": 0.62
-    },
-    "candidates": [
-      {
-        "name": "gouyu6",
-        "template": "resource/images/jiejieka/gouyu6.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "gouyu5",
-        "template": "resource/images/jiejieka/gouyu5.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "gouyu4",
-        "template": "resource/images/jiejieka/gouyu4.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "douyu6",
-        "template": "resource/images/jiejieka/douyu6.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "douyu5",
-        "template": "resource/images/jiejieka/douyu5.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "douyu4",
-        "template": "resource/images/jiejieka/douyu4.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "gouyu3",
-        "template": "resource/images/jiejieka/gouyu3.png",
-        "threshold": 0.95,
-        "matchType": 5
-      },
-      {
-        "name": "douyu2",
-        "template": "resource/images/jiejieka/douyu2.png",
-        "threshold": 0.95,
-        "matchType": 5
-      }
-    ],
-    "scroll": {
-      "x1Ratio": 0.325,
-      "y1Ratio": 0.78,
-      "x2Ratio": 0.325,
-      "y2Ratio": 0.3,
-      "duration": 850,
-      "jitterX": 18,
-      "jitterY": 22,
-      "durationJitter": 140
-    },
-    "resetAfterScan": false,
-    "stopOnStable": true,
-    "stopWhenNoNewMatchesAfterFirst": false,
-    "stopLowerPriorityOnMatch": true,
-    "stableDiffThreshold": 1.0,
-    "next": [
-      "SelectBestCard"
-    ],
-    "requireMatch": false,
-    "matchType": 5
-  },
-  "SelectBestCard": {
-    "Info": "从已记录的卡片里选择最高优先级目标，并定位到对应区域与位置。",
-    "action": "selectPriorityRecord",
-    "group": "jiejieka",
-    "currentRegion": "cross",
-    "maxScrolls": 8,
-    "resetScrolls": 10,
-    "recognitionIntervalMs": 700,
-    "scroll": {
-      "x1Ratio": 0.325,
-      "y1Ratio": 0.78,
-      "x2Ratio": 0.325,
-      "y2Ratio": 0.3,
-      "duration": 850,
-      "jitterX": 18,
-      "jitterY": 22,
-      "durationJitter": 140
-    },
-    "selectors": {
-      "local": {
-        "recognization": "OCR",
-        "target": "好友",
-        "ocrConfig": "config_chinese.txt",
+    "reset_top_cross": {
+      "description": "先切换到“跨区”以复位顶部状态",
+      "action": "click",
+      "recognizer": {
+        "type": "ocr",
+        "text": "跨区",
         "minScore": 0.5,
-        "roi": {
-          "xRatio": 0.17,
-          "yRatio": 0.13,
-          "widthRatio": 0.1,
-          "heightRatio": 0.1
-        },
-        "recognitionTimeoutMs": 10000,
-        "afterDelay": 1
+        "roi": "$vars.tab_cross_roi"
       },
-      "cross": {
-        "recognization": "OCR",
-        "target": "跨区",
-        "ocrConfig": "config_chinese.txt",
+      "afterDelayMs": 1000,
+      "next": ["switch_local"]
+    },
+    "switch_local": {
+      "description": "切换回“好友”（本区）",
+      "action": "click",
+      "recognizer": {
+        "type": "ocr",
+        "text": "好友",
         "minScore": 0.5,
-        "roi": {
-          "xRatio": 0.26,
-          "yRatio": 0.13,
-          "widthRatio": 0.1,
-          "heightRatio": 0.1
-        },
-        "recognitionTimeoutMs": 10000,
-        "afterDelay": 1
-      }
+        "roi": "$vars.tab_local_roi"
+      },
+      "afterDelayMs": 1000,
+      "next": ["collect_local"]
     },
-    "afterDelay": 1,
-    "next": [
-      "ClickEnterJieJie"
-    ]
-  },
-  "ClickEnterJieJie": {
-    "Info": "点击“进入结界”，进入最终选中的结界卡。",
-    "action": "click",
-    "recognization": "OCR",
-    "target": "进入结界",
-    "ocrConfig": "config_chinese.txt",
-    "minScore": 0.5,
-    "roi": {
-      "xRatio": 0.61,
-      "yRatio": 0.73,
-      "widthRatio": 0.16,
-      "heightRatio": 0.12
+    "collect_local": {
+      "description": "扫描本区结界卡并按优先级记录（插件动作）",
+      "action": "jiejieka.collect_cards",
+      "params": {
+        "group": "jiejieka",
+        "region": "local",
+        "clearExisting": true,
+        "threshold": 0.95,
+        "method": "ccoeff_normed",
+        "maxScrolls": 8,
+        "resetScrolls": 12,
+        "timeoutMs": 36000,
+        "intervalMs": 700,
+        "roi": "$vars.card_list_roi",
+        "scroll": "$vars.card_scroll",
+        "candidates": "$vars.card_candidates",
+        "stopOnStable": true,
+        "stopLowerPriorityOnMatch": true,
+        "stableDiffThreshold": 1.0
+      },
+      "next": ["switch_cross"]
     },
-    "recognitionTimeoutMs": 10000,
-    "recognitionIntervalMs": 500,
-    "afterDelay": 1,
-    "next": []
+    "switch_cross": {
+      "description": "切换到“跨区”标签",
+      "action": "click",
+      "recognizer": {
+        "type": "ocr",
+        "text": "跨区",
+        "minScore": 0.5,
+        "roi": "$vars.tab_cross_roi"
+      },
+      "afterDelayMs": 1000,
+      "next": ["collect_cross"]
+    },
+    "collect_cross": {
+      "description": "扫描跨区结界卡并与本区合并比较优先级（插件动作）",
+      "action": "jiejieka.collect_cards",
+      "params": {
+        "group": "jiejieka",
+        "region": "cross",
+        "clearExisting": false,
+        "threshold": 0.95,
+        "method": "ccoeff_normed",
+        "maxScrolls": 8,
+        "resetScrolls": 12,
+        "timeoutMs": 36000,
+        "intervalMs": 700,
+        "roi": "$vars.card_list_roi",
+        "scroll": "$vars.card_scroll",
+        "candidates": "$vars.card_candidates",
+        "stopOnStable": true,
+        "stopLowerPriorityOnMatch": true,
+        "stableDiffThreshold": 1.0
+      },
+      "next": ["select_best_card"]
+    },
+    "select_best_card": {
+      "description": "定位并点击最高优先级结界卡（插件动作）",
+      "action": "jiejieka.select_best_card",
+      "params": {
+        "group": "jiejieka",
+        "currentRegion": "cross",
+        "maxScrolls": 8,
+        "resetScrolls": 10,
+        "intervalMs": 700,
+        "scroll": "$vars.card_scroll",
+        "selectors": {
+          "local": {
+            "recognizer": { "type": "ocr", "text": "好友", "minScore": 0.5, "roi": "$vars.tab_local_roi" },
+            "timeoutMs": 10000,
+            "afterDelayMs": 1000
+          },
+          "cross": {
+            "recognizer": { "type": "ocr", "text": "跨区", "minScore": 0.5, "roi": "$vars.tab_cross_roi" },
+            "timeoutMs": 10000,
+            "afterDelayMs": 1000
+          }
+        }
+      },
+      "afterDelayMs": 1000,
+      "next": ["enter_selected_realm"]
+    },
+    "enter_selected_realm": {
+      "description": "OCR 点击“进入结界”",
+      "action": "click",
+      "recognizer": {
+        "type": "ocr",
+        "text": "进入结界",
+        "minScore": 0.5,
+        "roi": { "x": 0.61, "y": 0.73, "w": 0.16, "h": 0.12 }
+      },
+      "afterDelayMs": 1000,
+      "next": []
+    }
   }
 }
