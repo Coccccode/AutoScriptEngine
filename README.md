@@ -30,7 +30,9 @@
 - **调试与调度**：步骤执行实时高亮（运行中/命中分数与耗时/失败）、暂停/恢复、从选中步骤运行、任务队列（Playlist）与每日/间隔定时调度、任务 JSON 静态校验徽章。
 - **多实例与效率工具**：自动恢复全部历史实例、重命名/删除实例、多实例状态总览条、插件热重载面板、按级别着色的可搜索日志过滤、深色/浅色 QSS 主题与系统托盘最小化。
 
-### 4. JSON Schema 与双平台 CI
+### 4. JSON Schema、知识文档与双平台 CI
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（架构分层、多实例隔离、跨平台后端与后台操作机制）
+- [docs/WORKFLOW_GUIDE.md](docs/WORKFLOW_GUIDE.md)（v2 工作流 JSON 全字段速查与 Python 插件开发手册）
 - [schemas/task.schema.json](schemas/task.schema.json) 与 [schemas/config.schema.json](schemas/config.schema.json) 提供 VS Code 字段补全与校验。
 - [tools/validate_tasks.py](tools/validate_tasks.py) 静态检查 JSON 语法、`$vars` 引用、悬空步骤跳转与缺失模板图。
 - [.github/workflows/ci.yml](.github/workflows/ci.yml) 在 `ubuntu-latest` 与 `windows-latest` 自动构建并运行全部 C++ 与 Python 测试。

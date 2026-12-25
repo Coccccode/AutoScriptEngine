@@ -72,6 +72,7 @@ from ui.instance_state import InstanceState
 from ui.preview_canvas import PreviewCanvas
 from ui.scheduler import ScheduleManager, TaskPlaylistRunner
 from ui.theme import apply_theme, get_palette, set_badge_style, set_button_style
+from ui.workflow_editor import WorkflowEditorDialog
 
 _LOG_LEVEL_RE = re.compile(r"^\s*\[(DEBUG|INFO|WARN|WARNING|ERROR)\]\s*", re.IGNORECASE)
 MAX_LOG_ENTRIES = 3000
@@ -250,6 +251,11 @@ class MainWindow(QMainWindow):
         self.plugins_btn = QPushButton("插件管理")
         self.plugins_btn.clicked.connect(self._open_plugins)
         header.addWidget(self.plugins_btn)
+
+        self.editor_btn = QPushButton("流程编辑器")
+        set_button_style(self.editor_btn, "success")
+        self.editor_btn.clicked.connect(self._open_workflow_editor)
+        header.addWidget(self.editor_btn)
 
         self.playlist_btn = QPushButton("队列 / 定时")
         self.playlist_btn.clicked.connect(self._open_playlist)
@@ -1089,6 +1095,26 @@ class MainWindow(QMainWindow):
         dlg.exec()
         if dlg.reloaded_plugins:
             self._append_log(f"[INFO] 插件已热重载: {', '.join(dlg.reloaded_plugins)}")
+
+    def _open_workflow_editor(self) -> None:
+        item = self._active()
+        initial_path = (TASKS_DIR / item.task_file) if item.task_file else None
+        dlg = WorkflowEditorDialog(
+            initial_file=initial_path,
+            roi_provider=self.preview_canvas.last_roi,
+            parent=self,
+        )
+        dlg.task_saved.connect(self._on_workflow_saved)
+        dlg.exec()
+
+    def _on_workflow_saved(self, filename: str) -> None:
+        item = self._active()
+        item.task_file = filename
+        self._refresh_tasks()
+        if self.task_combo.findText(filename) >= 0:
+            self.task_combo.setCurrentText(filename)
+        self._sync_task_ui()
+        self._append_log(f"[INFO] 已从可视化编辑器保存任务: {filename}", instance=item.name)
 
     def _open_playlist(self) -> None:
         item = self._active()
