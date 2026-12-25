@@ -1240,10 +1240,12 @@ class MainWindow(QMainWindow):
     def _capture_preview_bytes(self, item: InstanceState) -> bytes | None:
         cfg_path = str(item.config_path)
         if engine is not None:
-            data = engine.latest_png(cfg_path, 1280, 720, 3000)
+            # Fetch native full resolution (0, 0) so PreviewCanvas coordinates,
+            # ROI overlays, and test_step match boxes align 1:1 pixel-for-pixel.
+            data = engine.latest_png(cfg_path, 0, 0, 3000)
             if data:
                 return bytes(data)
-            data = engine.capture_png(cfg_path, 1280, 720)
+            data = engine.capture_png(cfg_path, 0, 0)
             return bytes(data) if data else None
         if item.config.get("controlMode") == "adb" or item.config.get("captureBackend") == "adb":
             return adb_screenshot_png(
@@ -1356,9 +1358,27 @@ class MainWindow(QMainWindow):
             return
         if not save_path.lower().endswith(".png"):
             save_path += ".png"
-        if crop.save(save_path, "PNG"):
-            self._append_log(f"[INFO] 模板已保存: {save_path}", instance=self.active_instance_name)
-            self.status_bar.showMessage(f"模板已保存: {Path(save_path).name}", 4000)
+
+        item = self._active()
+        full_img = self.preview_canvas.current_image()
+        base_width = int(item.config.get("baseWidth", 1280) or 0)
+        to_save = crop
+        scale_note = ""
+        if (
+            base_width > 0
+            and full_img is not None
+            and full_img.width() > 0
+            and full_img.width() != base_width
+        ):
+            scale = base_width / float(full_img.width())
+            target_w = max(1, int(round(crop.width() * scale)))
+            target_h = max(1, int(round(crop.height() * scale)))
+            to_save = crop.scaled(target_w, target_h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            scale_note = f" (已按 baseWidth={base_width} 从 {crop.width()}x{crop.height()} 归一化为 {target_w}x{target_h})"
+
+        if to_save.save(save_path, "PNG"):
+            self._append_log(f"[INFO] 模板已保存: {save_path}{scale_note}", instance=self.active_instance_name)
+            self.status_bar.showMessage(f"模板已保存: {Path(save_path).name}{scale_note}", 4000)
         else:
             QMessageBox.critical(self, "保存失败", f"无法写入模板文件: {save_path}")
 
@@ -1560,6 +1580,16 @@ class MainWindow(QMainWindow):
                         "y": m.get("y"),
                         "label": str(m.get("text") or m.get("label") or step_id),
                         "score": m.get("score"),
+                    }
+                )
+        for o in result.get("ocr", []) if isinstance(result.get("ocr"), list) else []:
+            if isinstance(o, dict) and o.get("bounds"):
+                overlays.append(
+                    {
+                        "kind": "ocr",
+                        "bounds": o.get("bounds"),
+                        "label": str(o.get("text") or ""),
+                        "score": o.get("score"),
                     }
                 )
 
