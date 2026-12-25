@@ -8,7 +8,7 @@
 - **7 种内置识别器 (`recognizer.type`)**：
   - `template`：支持按整帧基准宽度 `baseWidth` 缩放、PNG Alpha 透明掩码匹配（`useMask`）、灰度匹配（`grayscale`）与 `TemplateCache` 自动热刷新
   - `multi_template`：多目标 NMS 匹配并将结果列表存入上下文状态 `ctx.state`
-  - `ocr`：跨平台 TCP 客户端 + 共享 `OcrServicePool`（内存 `image_base64` 传输，无临时文件），支持子串与正则匹配
+  - `ocr`：跨平台 TCP 客户端 + 共享 `OcrServicePool`（内存 `image_base64` 传输，无临时文件），内置跨平台 `RapidOCR` 服务（[tools/ocr_server.py](tools/ocr_server.py)）并兼容 `PaddleOCR-json`，支持子串与正则匹配
   - `color`：HSV 颜色范围占比检测（支持色调环绕）
   - `pixel`：多点 RGB 容差极速状态检测（<0.1ms）
   - `composite`：`allOf` / `anyOf` / `not` 组合条件识别
@@ -17,18 +17,19 @@
 - **18 种内置通用动作 (`action`)**：
   `noop`、`click`（支持 `offset` 偏移与 `repeat` 连点）、`doubleClick`、`longClick`、`swipe`、`drag`、`waitFor`、`waitVanish`、`ocr`、`keyPress`、`inputText`、`callTask`、`setVar`、`branch`、`loop`、`screenshot`、`log`（支持 `${state.xxx}` 插值）、`stop`
 - **全局异常拦截器 (`watchdogs`)**：按 `priority` 优先级周期巡检或在步骤失败时触发（如自动处理断线重连、随机邀请弹窗），恢复后无缝继续原步骤。
-- **插件化业务扩展**：具体游戏/业务流程（如阴阳师结界卡 [plugins/jiejieka/plugin.py](plugins/jiejieka/plugin.py)）以独立插件注册自定义 Action/Recognizer，共享 `ExecutionContext::state` 黑板状态，核心引擎零硬编码。
+- **插件化业务扩展**：具体业务流程以独立 Python 插件形式放置在 `plugins/` 目录下注册自定义 Action / Recognizer，共享 `ExecutionContext::state` 黑板状态，核心引擎零硬编码。
 - **真·多实例隔离与诊断**：按 `instanceKey` 隔离停止/暂停恢复信号、事件总线（`EventBus`）、日志回调、帧缓存；步骤失败时自动保存带 ROI 与候选框标注的诊断图到 `artifacts/failures/`。
 
 ### 2. 跨平台后端（Windows + Ubuntu）
 - **Windows**：WGC (Windows Graphics Capture，复用 D3D11 staging 纹理) / GDI `PrintWindow` 截屏；支持 `send_message` / `post_message` / `send_input` 三种输入模式；支持失焦窗口 `WM_ACTIVATE` 后台点击、最小化窗口无焦点恢复（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）与隐身后台模式（`WS_EX_LAYERED` `alpha=1` 保持 DWM 持续渲染）。
-- **Ubuntu (Linux)**：X11 截屏 + XTest 键鼠输入；Wayland 回退后端（`grim`/`gnome-screenshot` + `ydotool`）；无 X11 开发库时自动降级为 ADB。
+- **Ubuntu (Linux)**：X11 `XComposite` 遮挡穿透后台截屏 + `XSendEvent`（后台不劫持鼠标）/ `XTest`（前台硬件）双输入模式；Wayland 回退后端（`grim`/`gnome-screenshot` + `ydotool`）；无 X11 开发库时自动降级为 ADB。
 - **ADB（双平台通用）**：常驻持久 `adb shell` 交互管道（大幅降低单次点击/滑动延迟，断线自动重连）+ 拟人化高斯偏移点击与贝塞尔曲线滑动，模拟器彻底最小化或藏入托盘亦可全程后台运行。
 
 ### 3. PySide6 可视化工作台 (`ui/`)
-- **交互式预览画布**：鼠标悬停实时显示像素/比例坐标、拖框选取 ROI 一键复制 JSON、直接裁剪保存模板 PNG 到 `resource/images/`、点击“测试选中步骤”在预览图上叠加绘制命中绿框与 OCR 文本框。
-- **调试与调度**：步骤执行实时高亮（运行中/命中分数与耗时/失败）、暂停/恢复、从选中步骤运行、任务队列（Playlist）与每日/间隔定时调度、任务 JSON 静态校验徽章。
-- **多实例与效率工具**：自动恢复全部历史实例、重命名/删除实例、多实例状态总览条、插件热重载面板、按级别着色的可搜索日志过滤、深色/浅色 QSS 主题与系统托盘最小化。
+- **Apple / macOS 风格现代界面**：左侧实例导航栏 + 无框微浮雕圆角卡片 + 暗色/亮色主题切换 + 系统托盘最小化。
+- **可视化 JSON 流程编辑器**：节点画布直接拖线连接（`next` / `onFailure`）、点选删线、60 步撤销/重做（`Ctrl+Z`/`Ctrl+Y`）、下游子图一键折叠与展开、表单属性面板、变量与 Watchdog 管理及实时校验。
+- **交互式预览画布**：1:1 原始分辨率画面预览，悬停实时显示像素/比例坐标、拖框选取 ROI 一键复制或导入流程编辑器、按 `baseWidth` 自动归一化保存模板 PNG、测试步骤直接叠加命中绿框与 OCR 文本框。
+- **调试与调度**：步骤执行实时高亮（运行中/命中分数与耗时/失败）、暂停/恢复、从选中步骤运行、任务队列（Playlist）与每日/间隔定时调度、插件热重载与按级别着色的可搜索日志过滤。
 
 ### 4. JSON Schema、知识文档与双平台 CI
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（架构分层、多实例隔离、跨平台后端与后台操作机制）
@@ -45,7 +46,7 @@
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential cmake libopencv-dev libx11-dev libxtst-dev adb
+sudo apt install -y build-essential cmake libopencv-dev libx11-dev libxtst-dev libxcomposite-dev adb
 # 如需编译 Python 扩展模块和启动 PySide6 UI
 sudo apt install -y python3-dev python3-pip libxcb-cursor0
 python3 -m pip install -r requirements.txt
