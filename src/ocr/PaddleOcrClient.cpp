@@ -197,20 +197,38 @@ bool PaddleOcrClient::ensureReady()
 bool PaddleOcrClient::launchProcess()
 {
 	const auto exePath = resolveOcrExecutable(m_options.executablePath);
-	if (exePath.empty())
+	const std::filesystem::path pyServerScript = std::filesystem::exists("tools/ocr_server.py")
+		? std::filesystem::absolute("tools/ocr_server.py")
+		: std::filesystem::path{};
+
+	if (exePath.empty() && pyServerScript.empty())
 	{
-		Logger::error("ocr", "PaddleOCR executable not found. Start an OCR TCP server or place binary in vendor/.");
+		Logger::error("ocr", "No OCR backend found (neither vendor/PaddleOCR-json nor tools/ocr_server.py).");
 		return false;
 	}
 
-	const auto workDir = exePath.parent_path();
+	const bool usePythonServer = exePath.empty();
+	const auto workDir = usePythonServer ? pyServerScript.parent_path().parent_path() : exePath.parent_path();
 	m_process->terminate();
 
 #ifdef _WIN32
-	std::string cmdLine = "\"" + exePath.string() + "\" -port=" + std::to_string(m_options.port);
-	if (!m_options.configName.empty())
+	std::string cmdLine;
+	if (usePythonServer)
 	{
-		cmdLine += " --config_path=models/" + m_options.configName;
+		std::string pyExe = "python";
+		if (std::filesystem::exists(".venv/Scripts/python.exe"))
+		{
+			pyExe = std::filesystem::absolute(".venv/Scripts/python.exe").string();
+		}
+		cmdLine = "\"" + pyExe + "\" \"" + pyServerScript.string() + "\" --host " + m_options.host + " --port " + std::to_string(m_options.port);
+	}
+	else
+	{
+		cmdLine = "\"" + exePath.string() + "\" -port=" + std::to_string(m_options.port);
+		if (!m_options.configName.empty())
+		{
+			cmdLine += " --config_path=models/" + m_options.configName;
+		}
 	}
 
 	STARTUPINFOA si{};
@@ -232,7 +250,7 @@ bool PaddleOcrClient::launchProcess()
 		&si,
 		&pi))
 	{
-		Logger::error("ocr", "CreateProcessA failed for PaddleOCR, error=" + std::to_string(GetLastError()));
+		Logger::error("ocr", "CreateProcessA failed for OCR server, error=" + std::to_string(GetLastError()));
 		return false;
 	}
 	CloseHandle(pi.hThread);
@@ -241,13 +259,37 @@ bool PaddleOcrClient::launchProcess()
 	pid_t pid = fork();
 	if (pid < 0)
 	{
-		Logger::error("ocr", "fork() failed while launching PaddleOCR");
+		Logger::error("ocr", "fork() failed while launching OCR server");
 		return false;
 	}
 	if (pid == 0)
 	{
 		if (chdir(workDir.c_str()) != 0)
 		{
+			_exit(127);
+		}
+		if (usePythonServer)
+		{
+			std::string pyExe = "python3";
+			if (std::filesystem::exists(workDir / ".venv/bin/python"))
+			{
+				pyExe = (workDir / ".venv/bin/python").string();
+			}
+			std::string scriptStr = pyServerScript.string();
+			std::string hostFlag = "--host";
+			std::string hostVal = m_options.host;
+			std::string portFlag = "--port";
+			std::string portVal = std::to_string(m_options.port);
+			char* argv[] = {
+				pyExe.data(),
+				scriptStr.data(),
+				hostFlag.data(),
+				hostVal.data(),
+				portFlag.data(),
+				portVal.data(),
+				nullptr
+			};
+			execvp(pyExe.c_str(), argv);
 			_exit(127);
 		}
 		std::string portArg = "-port=" + std::to_string(m_options.port);
@@ -267,22 +309,23 @@ bool PaddleOcrClient::launchProcess()
 	m_process->pid = pid;
 #endif
 
-	for (int retry = 0; retry < 50; ++retry)
+	for (int retry = 0; retry < 75; ++retry)
 	{
 		if (!m_process->isAlive())
 		{
-			Logger::error("ocr", "PaddleOCR process exited prematurely during startup");
+			Logger::error("ocr", "OCR server process exited prematurely during startup");
 			return false;
 		}
 		if (canConnect())
 		{
-			Logger::info("ocr", "PaddleOCR started on " + m_options.host + ":" + std::to_string(m_options.port));
+			Logger::info("ocr", std::string(usePythonServer ? "RapidOCR server" : "PaddleOCR-json")
+				+ " started on " + m_options.host + ":" + std::to_string(m_options.port));
 			return true;
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(200));
 	}
 
-	Logger::error("ocr", "Timed out waiting for PaddleOCR on port " + std::to_string(m_options.port));
+	Logger::error("ocr", "Timed out waiting for OCR server on port " + std::to_string(m_options.port));
 	return false;
 }
 
