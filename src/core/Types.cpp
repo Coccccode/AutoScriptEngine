@@ -31,7 +31,6 @@ InstanceConfig InstanceConfig::fromJson(const nlohmann::json& j)
 
 	cfg.instanceName = j.value("instanceName", cfg.instanceName);
 
-	// Support both string ("adb"/"window") and legacy integer (0/1)
 	if (j.contains("controlType"))
 	{
 		if (j["controlType"].is_number_integer())
@@ -56,10 +55,12 @@ InstanceConfig InstanceConfig::fromJson(const nlohmann::json& j)
 		cfg.controlMode = ControlMode::Adb;
 	}
 
+	cfg.inputMode = j.value("inputMode", cfg.inputMode);
 	cfg.windowTitle = j.value("windowName", j.value("windowTitle", std::string{}));
 	cfg.targetWindowClass = j.value("targetWindowName", j.value("targetWindowClass", std::string{}));
 	cfg.adbPath = j.value("adbPath", cfg.adbPath);
 	cfg.deviceSerial = j.value("deviceSerial", std::string{});
+	cfg.adbPersistentShell = j.value("adbPersistentShell", cfg.adbPersistentShell);
 
 	if (j.contains("device") && j["device"].is_object())
 	{
@@ -111,6 +112,8 @@ InstanceConfig InstanceConfig::fromJson(const nlohmann::json& j)
 	cfg.baseWidth = j.value("baseWidth", cfg.baseWidth);
 	cfg.captureFps = j.value("captureFps", cfg.captureFps);
 	cfg.debugSaveScreenshots = j.value("debugSaveScreenshots", cfg.debugSaveScreenshots);
+	cfg.saveFailureSnapshots = j.value("saveFailureSnapshots", cfg.saveFailureSnapshots);
+	cfg.humanizeInput = j.value("humanizeInput", cfg.humanizeInput);
 	cfg.artifactsDir = j.value("artifactsDir", cfg.artifactsDir);
 	cfg.taskFile = j.value("taskFile", cfg.taskFile);
 	cfg.runTaskName = j.value("runTaskName", cfg.runTaskName);
@@ -142,10 +145,12 @@ nlohmann::json InstanceConfig::toJson() const
 		{ "instanceName", instanceName },
 		{ "controlMode", controlMode == ControlMode::Adb ? "adb" : "window" },
 		{ "captureBackend", captureBackend },
+		{ "inputMode", inputMode },
 		{ "windowName", windowTitle },
 		{ "targetWindowName", targetWindowClass },
 		{ "adbPath", adbPath },
 		{ "deviceSerial", deviceSerial },
+		{ "adbPersistentShell", adbPersistentShell },
 		{ "ocr", {
 			{ "host", ocrHost },
 			{ "port", ocrPort },
@@ -156,6 +161,8 @@ nlohmann::json InstanceConfig::toJson() const
 		{ "baseWidth", baseWidth },
 		{ "captureFps", captureFps },
 		{ "debugSaveScreenshots", debugSaveScreenshots },
+		{ "saveFailureSnapshots", saveFailureSnapshots },
+		{ "humanizeInput", humanizeInput },
 		{ "artifactsDir", artifactsDir },
 		{ "taskFile", taskFile },
 		{ "runTaskName", runTaskName }

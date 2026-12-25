@@ -46,13 +46,29 @@ struct OcrResult
 	}
 };
 
+struct StepEvent
+{
+	std::string type; // step_started | step_matched | step_failed | watchdog_triggered | task_started | task_finished
+	std::string instanceKey;
+	std::string taskName;
+	std::string stepId;
+	std::string action;
+	bool ok = false;
+	double score = 0.0;
+	cv::Rect bounds{ 0, 0, 0, 0 };
+	int elapsedMs = 0;
+	int attempt = 0;
+	std::string message;
+};
+
 struct InstanceConfig
 {
 	std::string instanceName = "Instance 1";
 	ControlMode controlMode = ControlMode::Adb;
-	std::string captureBackend = "auto"; // auto | wgc | gdi | x11 | adb
+	std::string captureBackend = "auto"; // auto | wgc | gdi | x11 | wayland | adb
+	std::string inputMode = "send_message"; // Win32: send_message | post_message | send_input
 
-	// Window controller settings (Windows / Linux X11)
+	// Window controller settings (Windows / Linux X11 / Wayland)
 	std::string windowTitle;
 	std::string targetWindowClass;
 	std::uint64_t windowHandle = 0;       // HWND on Windows, X11 Window ID on Linux
@@ -61,6 +77,7 @@ struct InstanceConfig
 	// ADB settings (Windows + Linux)
 	std::string adbPath = "adb";
 	std::string deviceSerial;
+	bool adbPersistentShell = true;
 
 	// OCR settings
 	std::string ocrHost = "127.0.0.1";
@@ -73,6 +90,8 @@ struct InstanceConfig
 	int baseWidth = 1280; // Reference width for template scaling (0 = disable scaling)
 	int captureFps = 30;
 	bool debugSaveScreenshots = false;
+	bool saveFailureSnapshots = true;
+	bool humanizeInput = true;
 	std::string artifactsDir = "artifacts";
 
 	// UI metadata

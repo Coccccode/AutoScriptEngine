@@ -3,6 +3,7 @@
 #include "X11WindowController.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -11,6 +12,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
+#include <X11/keysym.h>
 
 #include "ase/Logger.hpp"
 #include "ase/Random.hpp"
@@ -92,6 +94,73 @@ std::vector<Window> queryClientWindows(Display* dpy)
 		XFree(children);
 	}
 	return result;
+}
+
+std::string toLowerTrim(const std::string& s)
+{
+	std::size_t start = 0;
+	while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start])))
+	{
+		++start;
+	}
+	std::size_t end = s.size();
+	while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1])))
+	{
+		--end;
+	}
+	std::string out;
+	out.reserve(end - start);
+	for (std::size_t i = start; i < end; ++i)
+	{
+		out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[i]))));
+	}
+	return out;
+}
+
+std::string mapX11KeysymName(const std::string& rawKey)
+{
+	const std::string key = toLowerTrim(rawKey);
+	if (key.empty()) return {};
+
+	if (key == "enter" || key == "return") return "Return";
+	if (key == "esc" || key == "escape") return "Escape";
+	if (key == "backspace" || key == "back") return "BackSpace";
+	if (key == "tab") return "Tab";
+	if (key == "space") return "space";
+	if (key == "delete" || key == "del") return "Delete";
+	if (key == "insert" || key == "ins") return "Insert";
+	if (key == "home") return "Home";
+	if (key == "end") return "End";
+	if (key == "pageup" || key == "page_up" || key == "pgup") return "Page_Up";
+	if (key == "pagedown" || key == "page_down" || key == "pgdn") return "Page_Down";
+	if (key == "up") return "Up";
+	if (key == "down") return "Down";
+	if (key == "left") return "Left";
+	if (key == "right") return "Right";
+	if (key == "shift") return "Shift_L";
+	if (key == "ctrl" || key == "control") return "Control_L";
+	if (key == "alt") return "Alt_L";
+
+	if (key.size() >= 2 && key[0] == 'f')
+	{
+		const std::string numPart = key.substr(1);
+		const bool allDigits = std::all_of(numPart.begin(), numPart.end(), [](unsigned char c) {
+			return std::isdigit(c) != 0;
+		});
+		if (allDigits)
+		{
+			return "F" + numPart;
+		}
+	}
+
+	return rawKey;
+}
+
+bool asciiCharNeedsShift(char c)
+{
+	if (c >= 'A' && c <= 'Z') return true;
+	static constexpr const char* kShiftedChars = "~!@#$%^&*()_+{}|:\"<>?";
+	return std::strchr(kShiftedChars, c) != nullptr;
 }
 } // namespace
 
@@ -230,38 +299,38 @@ void X11WindowController::click(int x, int y)
 	int rx = 0, ry = 0;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		const int cx = x + Random::rangeInt(-3, 3);
-		const int cy = y + Random::rangeInt(-3, 3);
+		const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
+		const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 		if (!clientToRootLocked(cx, cy, rx, ry)) return;
 		XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime);
 		XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
 		XFlush(m_display);
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(30, 80)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(30, 80) : 30));
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
 		XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
 		XFlush(m_display);
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(50, 140)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
 }
 
 void X11WindowController::doubleClick(int x, int y)
 {
 	click(x, y);
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(80, 180)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(80, 180) : 100));
 	click(x, y);
 }
 
 void X11WindowController::longClick(int x, int y, int durationMs)
 {
 	int rx = 0, ry = 0;
-	const int dur = std::max(100, durationMs + Random::rangeInt(-80, 80));
+	const int dur = std::max(100, durationMs + (m_config.humanizeInput ? Random::rangeInt(-80, 80) : 0));
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		const int cx = x + Random::rangeInt(-3, 3);
-		const int cy = y + Random::rangeInt(-3, 3);
+		const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
+		const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 		if (!clientToRootLocked(cx, cy, rx, ry)) return;
 		XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime);
 		XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
@@ -274,7 +343,7 @@ void X11WindowController::longClick(int x, int y, int durationMs)
 		XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
 		XFlush(m_display);
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(50, 140)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
 }
 
 void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
@@ -286,22 +355,41 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 		{
 			return;
 		}
-		XTestFakeMotionEvent(m_display, -1, rx1, ry1, CurrentTime);
-		XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
-		XFlush(m_display);
 	}
 
 	constexpr int steps = 24;
 	const int stepDelay = std::max(8, durationMs / steps);
-	const double dx = static_cast<double>(rx2 - rx1) / steps;
-	const double dy = static_cast<double>(ry2 - ry1) / steps;
+	std::vector<cv::Point> path;
+	if (m_config.humanizeInput)
+	{
+		path = Random::humanizedSwipePath(rx1, ry1, rx2, ry2, steps);
+	}
+	else
+	{
+		path.reserve(static_cast<std::size_t>(steps + 1));
+		for (int i = 0; i <= steps; ++i)
+		{
+			const double t = static_cast<double>(i) / static_cast<double>(steps);
+			path.emplace_back(
+				static_cast<int>(rx1 + (rx2 - rx1) * t),
+				static_cast<int>(ry1 + (ry2 - ry1) * t));
+		}
+	}
 
-	for (int i = 1; i <= steps; ++i)
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (!m_display) return;
+		XTestFakeMotionEvent(m_display, -1, path.front().x, path.front().y, CurrentTime);
+		XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
+		XFlush(m_display);
+	}
+
+	for (std::size_t i = 1; i < path.size(); ++i)
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
-		XTestFakeMotionEvent(m_display, -1, static_cast<int>(rx1 + dx * i), static_cast<int>(ry1 + dy * i), CurrentTime);
+		XTestFakeMotionEvent(m_display, -1, path[i].x, path[i].y, CurrentTime);
 		XFlush(m_display);
 	}
 
@@ -311,12 +399,107 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 		XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
 		XFlush(m_display);
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(50, 140)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
 }
 
 void X11WindowController::drag(int x1, int y1, int x2, int y2, int durationMs)
 {
 	swipe(x1, y1, x2, y2, durationMs);
+}
+
+void X11WindowController::keyPress(const std::string& key)
+{
+	const std::string symName = mapX11KeysymName(key);
+	if (symName.empty()) return;
+
+	const KeySym sym = XStringToKeysym(symName.c_str());
+	if (sym == NoSymbol)
+	{
+		Logger::warn("x11", "Unknown X11 keysym for key: '" + key + "'");
+		return;
+	}
+
+	KeyCode kc = 0;
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (!m_display) return;
+		kc = XKeysymToKeycode(m_display, sym);
+		if (kc == 0)
+		{
+			Logger::warn("x11", "No X11 keycode mapped for key: '" + key + "'");
+			return;
+		}
+		XTestFakeKeyEvent(m_display, kc, True, CurrentTime);
+		XFlush(m_display);
+	}
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(25, 65) : 20));
+
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (!m_display) return;
+		XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
+		XFlush(m_display);
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(30, 90) : 30));
+}
+
+void X11WindowController::inputText(const std::string& text)
+{
+	if (text.empty()) return;
+
+	KeyCode shiftKc = 0;
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (!m_display) return;
+		shiftKc = XKeysymToKeycode(m_display, XK_Shift_L);
+	}
+
+	for (char c : text)
+	{
+		const unsigned char uc = static_cast<unsigned char>(c);
+		KeySym sym = NoSymbol;
+		bool needShift = false;
+
+		if (c == '\n')
+		{
+			sym = XK_Return;
+		}
+		else if (c == '\t')
+		{
+			sym = XK_Tab;
+		}
+		else if (uc >= 0x20 && uc <= 0x7E)
+		{
+			sym = static_cast<KeySym>(uc);
+			needShift = asciiCharNeedsShift(c);
+		}
+		else
+		{
+			continue;
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			if (!m_display) return;
+			const KeyCode kc = XKeysymToKeycode(m_display, sym);
+			if (kc == 0) continue;
+
+			if (needShift && shiftKc != 0)
+			{
+				XTestFakeKeyEvent(m_display, shiftKc, True, CurrentTime);
+			}
+			XTestFakeKeyEvent(m_display, kc, True, CurrentTime);
+			XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
+			if (needShift && shiftKc != 0)
+			{
+				XTestFakeKeyEvent(m_display, shiftKc, False, CurrentTime);
+			}
+			XFlush(m_display);
+		}
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(12, 35) : 8));
+	}
 }
 
 cv::Size X11WindowController::screenSize()

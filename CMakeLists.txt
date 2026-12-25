@@ -30,6 +30,7 @@ endif()
 set(ASE_CORE_SOURCES
     src/core/Types.cpp
     src/core/Logger.cpp
+    src/core/EventBus.cpp
     src/core/Random.cpp
     src/core/TaskControl.cpp
     src/core/FrameCache.cpp
@@ -50,10 +51,15 @@ if(WIN32)
         src/controller/win/WindowsGraphicsCapture.cpp
         src/controller/win/Win32WindowController.cpp
     )
-elseif(ASE_X11_ENABLED)
+elseif(UNIX AND NOT APPLE)
     list(APPEND ASE_CORE_SOURCES
-        src/controller/linux/X11WindowController.cpp
+        src/controller/linux/WaylandController.cpp
     )
+    if(ASE_X11_ENABLED)
+        list(APPEND ASE_CORE_SOURCES
+            src/controller/linux/X11WindowController.cpp
+        )
+    endif()
 endif()
 
 add_library(ase_core STATIC ${ASE_CORE_SOURCES})

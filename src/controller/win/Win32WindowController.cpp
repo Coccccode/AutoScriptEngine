@@ -3,11 +3,18 @@
 #include "Win32WindowController.hpp"
 #include "WindowsGraphicsCapture.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 
 #include <opencv2/imgproc.hpp>
 
+#include "ase/Logger.hpp"
 #include "ase/Random.hpp"
 
 namespace ase
@@ -15,6 +22,27 @@ namespace ase
 
 namespace
 {
+struct StealthWindowState
+{
+	LONG_PTR origExStyle = 0;
+	bool hadLayered = false;
+	COLORREF origColorKey = 0;
+	BYTE origAlpha = 255;
+	DWORD origFlags = LWA_ALPHA;
+};
+
+std::mutex& stealthMutex()
+{
+	static std::mutex mtx;
+	return mtx;
+}
+
+std::unordered_map<std::uint64_t, StealthWindowState>& stealthStates()
+{
+	static std::unordered_map<std::uint64_t, StealthWindowState> states;
+	return states;
+}
+
 std::wstring utf8ToWide(const std::string& text)
 {
 	if (text.empty()) return {};
@@ -88,6 +116,115 @@ BOOL CALLBACK enumFindTitleProc(HWND hwnd, LPARAM lParam)
 	}
 	return TRUE;
 }
+
+std::string toLowerTrim(const std::string& s)
+{
+	std::size_t start = 0;
+	while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start])))
+	{
+		++start;
+	}
+	std::size_t end = s.size();
+	while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1])))
+	{
+		--end;
+	}
+	std::string out;
+	out.reserve(end - start);
+	for (std::size_t i = start; i < end; ++i)
+	{
+		out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[i]))));
+	}
+	return out;
+}
+
+WORD resolveWin32VirtualKey(const std::string& rawKey)
+{
+	const std::string key = toLowerTrim(rawKey);
+	if (key.empty()) return 0;
+
+	if (key == "enter" || key == "return") return VK_RETURN;
+	if (key == "esc" || key == "escape") return VK_ESCAPE;
+	if (key == "tab") return VK_TAB;
+	if (key == "space") return VK_SPACE;
+	if (key == "backspace" || key == "back") return VK_BACK;
+	if (key == "delete" || key == "del") return VK_DELETE;
+	if (key == "insert" || key == "ins") return VK_INSERT;
+	if (key == "home") return VK_HOME;
+	if (key == "end") return VK_END;
+	if (key == "pageup" || key == "page_up" || key == "pgup") return VK_PRIOR;
+	if (key == "pagedown" || key == "page_down" || key == "pgdn") return VK_NEXT;
+	if (key == "up") return VK_UP;
+	if (key == "down") return VK_DOWN;
+	if (key == "left") return VK_LEFT;
+	if (key == "right") return VK_RIGHT;
+	if (key == "shift") return VK_SHIFT;
+	if (key == "ctrl" || key == "control") return VK_CONTROL;
+	if (key == "alt") return VK_MENU;
+
+	if (key.size() >= 2 && key[0] == 'f')
+	{
+		const std::string numPart = key.substr(1);
+		const bool allDigits = std::all_of(numPart.begin(), numPart.end(), [](unsigned char c) {
+			return std::isdigit(c) != 0;
+		});
+		if (allDigits)
+		{
+			const int fn = std::atoi(numPart.c_str());
+			if (fn >= 1 && fn <= 24)
+			{
+				return static_cast<WORD>(VK_F1 + (fn - 1));
+			}
+		}
+	}
+
+	if (key.size() == 1)
+	{
+		const unsigned char ch = static_cast<unsigned char>(key[0]);
+		if (ch >= 'a' && ch <= 'z')
+		{
+			return static_cast<WORD>('A' + (ch - 'a'));
+		}
+		if (ch >= '0' && ch <= '9')
+		{
+			return static_cast<WORD>(ch);
+		}
+	}
+
+	const bool allDigits = std::all_of(key.begin(), key.end(), [](unsigned char c) {
+		return std::isdigit(c) != 0;
+	});
+	if (allDigits)
+	{
+		const int code = std::atoi(key.c_str());
+		if (code >= 1 && code <= 254)
+		{
+			return static_cast<WORD>(code);
+		}
+	}
+
+	return 0;
+}
+
+bool isExtendedVirtualKey(WORD vk)
+{
+	switch (vk)
+	{
+	case VK_INSERT:
+	case VK_DELETE:
+	case VK_HOME:
+	case VK_END:
+	case VK_PRIOR:
+	case VK_NEXT:
+	case VK_LEFT:
+	case VK_UP:
+	case VK_RIGHT:
+	case VK_DOWN:
+		return true;
+	default:
+		return false;
+	}
+}
 } // namespace
 
 Win32WindowController::Win32WindowController(const InstanceConfig& config)
@@ -106,7 +243,121 @@ Win32WindowController::Win32WindowController(const InstanceConfig& config)
 	}
 }
 
-Win32WindowController::~Win32WindowController() = default;
+Win32WindowController::~Win32WindowController()
+{
+	if (m_stealthEnabled && m_topHwnd)
+	{
+		setStealthBackground(false);
+	}
+}
+
+bool Win32WindowController::setWindowStealthBackground(std::uint64_t hwndVal, bool enable)
+{
+	if (hwndVal == 0) return false;
+	HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndVal));
+	if (!IsWindow(hwnd)) return false;
+
+	std::lock_guard<std::mutex> lock(stealthMutex());
+	auto& states = stealthStates();
+
+	if (enable)
+	{
+		if (IsIconic(hwnd))
+		{
+			ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+		}
+
+		auto it = states.find(hwndVal);
+		if (it == states.end())
+		{
+			StealthWindowState state{};
+			state.origExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+			state.hadLayered = (state.origExStyle & WS_EX_LAYERED) != 0;
+			if (state.hadLayered)
+			{
+				COLORREF crKey = 0;
+				BYTE alpha = 255;
+				DWORD flags = 0;
+				if (GetLayeredWindowAttributes(hwnd, &crKey, &alpha, &flags))
+				{
+					state.origColorKey = crKey;
+					state.origAlpha = alpha;
+					state.origFlags = flags;
+				}
+			}
+			states.emplace(hwndVal, state);
+		}
+
+		const LONG_PTR currentEx = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+		if ((currentEx & WS_EX_LAYERED) == 0)
+		{
+			SetWindowLongPtrW(hwnd, GWL_EXSTYLE, currentEx | WS_EX_LAYERED);
+		}
+		SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+		SetWindowPos(
+			hwnd,
+			HWND_BOTTOM,
+			0,
+			0,
+			0,
+			0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+		return true;
+	}
+
+	auto it = states.find(hwndVal);
+	if (it != states.end())
+	{
+		const StealthWindowState state = it->second;
+		states.erase(it);
+
+		if (state.hadLayered)
+		{
+			SetWindowLongPtrW(hwnd, GWL_EXSTYLE, state.origExStyle);
+			SetLayeredWindowAttributes(hwnd, state.origColorKey, state.origAlpha, state.origFlags);
+		}
+		else
+		{
+			SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+			SetWindowLongPtrW(hwnd, GWL_EXSTYLE, state.origExStyle);
+		}
+	}
+	else
+	{
+		const LONG_PTR currentEx = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+		if ((currentEx & WS_EX_LAYERED) != 0)
+		{
+			SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+			SetWindowLongPtrW(hwnd, GWL_EXSTYLE, currentEx & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+		}
+	}
+
+	SetWindowPos(
+		hwnd,
+		nullptr,
+		0,
+		0,
+		0,
+		0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+	return true;
+}
+
+bool Win32WindowController::setStealthBackground(bool enable)
+{
+	if (!m_topHwnd)
+	{
+		resolveWindows();
+		if (!m_topHwnd) return false;
+	}
+	const std::uint64_t hwndVal = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(m_topHwnd));
+	const bool ok = setWindowStealthBackground(hwndVal, enable);
+	if (ok)
+	{
+		m_stealthEnabled = enable;
+	}
+	return ok;
+}
 
 void Win32WindowController::resolveWindows()
 {
@@ -142,6 +393,51 @@ void Win32WindowController::resolveWindows()
 			m_targetHwnd = child;
 		}
 	}
+}
+
+void Win32WindowController::dispatchWindowMessage(UINT msg, WPARAM wParam, LPARAM lParam) const
+{
+	if (m_config.inputMode == "post_message")
+	{
+		PostMessageW(m_targetHwnd, msg, wParam, lParam);
+	}
+	else
+	{
+		SendMessageW(m_targetHwnd, msg, wParam, lParam);
+	}
+}
+
+void Win32WindowController::sendMouseInputAtClient(int x, int y, DWORD mouseFlags) const
+{
+	POINT pt{ x, y };
+	if (!ClientToScreen(m_targetHwnd, &pt))
+	{
+		return;
+	}
+
+	int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+	int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+	int vWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+	int vHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+	if (vWidth <= 1 || vHeight <= 1)
+	{
+		vLeft = 0;
+		vTop = 0;
+		vWidth = std::max(2, GetSystemMetrics(SM_CXSCREEN));
+		vHeight = std::max(2, GetSystemMetrics(SM_CYSCREEN));
+	}
+
+	const LONG absX = static_cast<LONG>(std::lround(
+		(static_cast<double>(pt.x - vLeft) * 65535.0) / static_cast<double>(vWidth - 1)));
+	const LONG absY = static_cast<LONG>(std::lround(
+		(static_cast<double>(pt.y - vTop) * 65535.0) / static_cast<double>(vHeight - 1)));
+
+	INPUT input{};
+	input.type = INPUT_MOUSE;
+	input.mi.dx = absX;
+	input.mi.dy = absY;
+	input.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE | mouseFlags;
+	SendInput(1, &input, sizeof(INPUT));
 }
 
 std::string Win32WindowController::backendName() const
@@ -239,6 +535,14 @@ cv::Mat Win32WindowController::captureScreen()
 		if (!isConnected()) return {};
 	}
 
+	// Auto-restore minimized window without stealing foreground focus so DWM resumes rendering
+	if (m_topHwnd && IsIconic(m_topHwnd))
+	{
+		ShowWindow(m_topHwnd, SW_SHOWNOACTIVATE);
+		SetWindowPos(m_topHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+	}
+
 	if (m_useWgc && m_wgc)
 	{
 		cv::Mat frame = m_wgc->capture(m_topHwnd);
@@ -262,33 +566,56 @@ cv::Mat Win32WindowController::captureScreen()
 void Win32WindowController::click(int x, int y)
 {
 	if (!isConnected()) return;
-	const int cx = x + Random::rangeInt(-4, 4);
-	const int cy = y + Random::rangeInt(-4, 4);
+	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
+	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
+	const int holdMs = m_config.humanizeInput ? Random::rangeInt(30, 80) : 30;
+	const int postMs = m_config.humanizeInput ? Random::rangeInt(50, 140) : 40;
 
-	SendMessageW(m_targetHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(30, 80)));
-	SendMessageW(m_targetHwnd, WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(50, 140)));
+	if (m_config.inputMode == "send_input")
+	{
+		sendMouseInputAtClient(cx, cy, MOUSEEVENTF_LEFTDOWN);
+		std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
+		sendMouseInputAtClient(cx, cy, MOUSEEVENTF_LEFTUP);
+	}
+	else
+	{
+		dispatchWindowMessage(WM_ACTIVATE, MAKEWPARAM(WA_ACTIVE, 0), 0);
+		dispatchWindowMessage(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
+		std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
+		dispatchWindowMessage(WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(postMs));
 }
 
 void Win32WindowController::doubleClick(int x, int y)
 {
 	click(x, y);
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(80, 180)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(80, 180) : 100));
 	click(x, y);
 }
 
 void Win32WindowController::longClick(int x, int y, int durationMs)
 {
 	if (!isConnected()) return;
-	const int cx = x + Random::rangeInt(-4, 4);
-	const int cy = y + Random::rangeInt(-4, 4);
-	const int dur = std::max(100, durationMs + Random::rangeInt(-80, 80));
+	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
+	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
+	const int dur = std::max(100, durationMs + (m_config.humanizeInput ? Random::rangeInt(-80, 80) : 0));
+	const int postMs = m_config.humanizeInput ? Random::rangeInt(50, 140) : 40;
 
-	SendMessageW(m_targetHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
-	std::this_thread::sleep_for(std::chrono::milliseconds(dur));
-	SendMessageW(m_targetHwnd, WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(50, 140)));
+	if (m_config.inputMode == "send_input")
+	{
+		sendMouseInputAtClient(cx, cy, MOUSEEVENTF_LEFTDOWN);
+		std::this_thread::sleep_for(std::chrono::milliseconds(dur));
+		sendMouseInputAtClient(cx, cy, MOUSEEVENTF_LEFTUP);
+	}
+	else
+	{
+		dispatchWindowMessage(WM_ACTIVATE, MAKEWPARAM(WA_ACTIVE, 0), 0);
+		dispatchWindowMessage(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
+		std::this_thread::sleep_for(std::chrono::milliseconds(dur));
+		dispatchWindowMessage(WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(postMs));
 }
 
 void Win32WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
@@ -296,25 +623,128 @@ void Win32WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs
 	if (!isConnected()) return;
 	constexpr int steps = 24;
 	const int stepDelay = std::max(8, durationMs / steps);
-	const double dx = static_cast<double>(x2 - x1) / steps;
-	const double dy = static_cast<double>(y2 - y1) / steps;
 
-	SendMessageW(m_targetHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x1, y1));
-	std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
-	for (int i = 1; i <= steps; ++i)
+	std::vector<cv::Point> path;
+	if (m_config.humanizeInput)
 	{
-		const int cx = static_cast<int>(x1 + dx * i);
-		const int cy = static_cast<int>(y1 + dy * i);
-		SendMessageW(m_targetHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(cx, cy));
-		std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
+		path = Random::humanizedSwipePath(x1, y1, x2, y2, steps);
 	}
-	SendMessageW(m_targetHwnd, WM_LBUTTONUP, 0, MAKELPARAM(x2, y2));
-	std::this_thread::sleep_for(std::chrono::milliseconds(Random::rangeInt(50, 140)));
+	else
+	{
+		path.reserve(static_cast<std::size_t>(steps + 1));
+		for (int i = 0; i <= steps; ++i)
+		{
+			const double t = static_cast<double>(i) / static_cast<double>(steps);
+			path.emplace_back(
+				static_cast<int>(x1 + (x2 - x1) * t),
+				static_cast<int>(y1 + (y2 - y1) * t));
+		}
+	}
+
+	if (m_config.inputMode == "send_input")
+	{
+		sendMouseInputAtClient(path.front().x, path.front().y, MOUSEEVENTF_LEFTDOWN);
+		for (std::size_t i = 1; i < path.size(); ++i)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
+			sendMouseInputAtClient(path[i].x, path[i].y, 0);
+		}
+		sendMouseInputAtClient(path.back().x, path.back().y, MOUSEEVENTF_LEFTUP);
+	}
+	else
+	{
+		dispatchWindowMessage(WM_ACTIVATE, MAKEWPARAM(WA_ACTIVE, 0), 0);
+		dispatchWindowMessage(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(path.front().x, path.front().y));
+		for (std::size_t i = 1; i < path.size(); ++i)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
+			dispatchWindowMessage(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(path[i].x, path[i].y));
+		}
+		dispatchWindowMessage(WM_LBUTTONUP, 0, MAKELPARAM(path.back().x, path.back().y));
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
 }
 
 void Win32WindowController::drag(int x1, int y1, int x2, int y2, int durationMs)
 {
 	swipe(x1, y1, x2, y2, durationMs);
+}
+
+void Win32WindowController::keyPress(const std::string& key)
+{
+	if (!isConnected()) return;
+	const WORD vk = resolveWin32VirtualKey(key);
+	if (vk == 0)
+	{
+		Logger::warn("win32", "Unknown Win32 key name: '" + key + "'");
+		return;
+	}
+
+	const int holdMs = m_config.humanizeInput ? Random::rangeInt(25, 65) : 25;
+	if (m_config.inputMode == "send_input")
+	{
+		INPUT down{};
+		down.type = INPUT_KEYBOARD;
+		down.ki.wVk = vk;
+		SendInput(1, &down, sizeof(INPUT));
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
+
+		INPUT up{};
+		up.type = INPUT_KEYBOARD;
+		up.ki.wVk = vk;
+		up.ki.dwFlags = KEYEVENTF_KEYUP;
+		SendInput(1, &up, sizeof(INPUT));
+	}
+	else
+	{
+		const UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+		const UINT extBit = isExtendedVirtualKey(vk) ? (1u << 24) : 0u;
+		const LPARAM downLp = static_cast<LPARAM>(1u | (scan << 16) | extBit);
+		const LPARAM upLp = static_cast<LPARAM>(1u | (scan << 16) | extBit | (1u << 30) | (1u << 31));
+
+		dispatchWindowMessage(WM_ACTIVATE, MAKEWPARAM(WA_ACTIVE, 0), 0);
+		dispatchWindowMessage(WM_KEYDOWN, static_cast<WPARAM>(vk), downLp);
+		std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
+		dispatchWindowMessage(WM_KEYUP, static_cast<WPARAM>(vk), upLp);
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(30, 90) : 30));
+}
+
+void Win32WindowController::inputText(const std::string& text)
+{
+	if (text.empty() || !isConnected()) return;
+	const std::wstring wide = utf8ToWide(text);
+	if (wide.empty()) return;
+
+	if (m_config.inputMode == "send_input")
+	{
+		for (wchar_t ch : wide)
+		{
+			INPUT inputs[2]{};
+			inputs[0].type = INPUT_KEYBOARD;
+			inputs[0].ki.wVk = 0;
+			inputs[0].ki.wScan = static_cast<WORD>(ch);
+			inputs[0].ki.dwFlags = KEYEVENTF_UNICODE;
+
+			inputs[1].type = INPUT_KEYBOARD;
+			inputs[1].ki.wVk = 0;
+			inputs[1].ki.wScan = static_cast<WORD>(ch);
+			inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+
+			SendInput(2, inputs, sizeof(INPUT));
+			std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(12, 35) : 5));
+		}
+	}
+	else
+	{
+		dispatchWindowMessage(WM_ACTIVATE, MAKEWPARAM(WA_ACTIVE, 0), 0);
+		for (wchar_t ch : wide)
+		{
+			dispatchWindowMessage(WM_CHAR, static_cast<WPARAM>(ch), 1);
+			std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(12, 35) : 5));
+		}
+	}
 }
 
 cv::Size Win32WindowController::screenSize()

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -18,6 +19,7 @@
 #include "ase/CachedController.hpp"
 #include "ase/CaptureService.hpp"
 #include "ase/ControllerFactory.hpp"
+#include "ase/EventBus.hpp"
 #include "ase/ExecutionContext.hpp"
 #include "ase/FrameCache.hpp"
 #include "ase/Logger.hpp"
@@ -27,10 +29,53 @@
 #include "ase/Types.hpp"
 #include "ase/Vision.hpp"
 
+#ifdef _WIN32
+#include "../controller/win/Win32WindowController.hpp"
+#endif
+
 namespace py = pybind11;
 
 namespace
 {
+
+// ---------- Track Python-owned callbacks for safe interpreter teardown ----------
+
+std::mutex g_pyCallbacksMutex;
+std::unordered_set<std::string> g_pyActionNames;
+std::unordered_set<std::string> g_pyRecognizerNames;
+std::unordered_set<std::string> g_pyEventKeys;
+std::unordered_set<std::string> g_pyLogKeys;
+
+void clearAllPythonCallbacks()
+{
+	std::unordered_set<std::string> actions;
+	std::unordered_set<std::string> recognizers;
+	std::unordered_set<std::string> eventKeys;
+	std::unordered_set<std::string> logKeys;
+	{
+		std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+		actions.swap(g_pyActionNames);
+		recognizers.swap(g_pyRecognizerNames);
+		eventKeys.swap(g_pyEventKeys);
+		logKeys.swap(g_pyLogKeys);
+	}
+	for (const auto& name : actions)
+	{
+		ase::ActionRegistry::global().unregisterAction(name);
+	}
+	for (const auto& name : recognizers)
+	{
+		ase::ActionRegistry::global().unregisterRecognizer(name);
+	}
+	for (const auto& key : eventKeys)
+	{
+		ase::EventBus::clearCallback(key);
+	}
+	for (const auto& key : logKeys)
+	{
+		ase::Logger::clearCallback(key);
+	}
+}
 
 // ---------- JSON <-> Python conversion ----------
 
@@ -103,6 +148,28 @@ py::dict matchToPyDict(const ase::MatchResult& m)
 	bounds["y"] = m.bounds.y;
 	bounds["w"] = m.bounds.width;
 	bounds["h"] = m.bounds.height;
+	d["bounds"] = bounds;
+	return d;
+}
+
+py::dict eventToPyDict(const ase::StepEvent& ev)
+{
+	py::dict d;
+	d["type"] = ev.type;
+	d["instance_key"] = ev.instanceKey;
+	d["task_name"] = ev.taskName;
+	d["step_id"] = ev.stepId;
+	d["action"] = ev.action;
+	d["ok"] = ev.ok;
+	d["score"] = ev.score;
+	d["elapsed_ms"] = ev.elapsedMs;
+	d["attempt"] = ev.attempt;
+	d["message"] = ev.message;
+	py::dict bounds;
+	bounds["x"] = ev.bounds.x;
+	bounds["y"] = ev.bounds.y;
+	bounds["w"] = ev.bounds.width;
+	bounds["h"] = ev.bounds.height;
 	d["bounds"] = bounds;
 	return d;
 }
@@ -237,12 +304,26 @@ public:
 		m_ctx->controller().drag(x1, y1, x2, y2, durationMs);
 	}
 
+	void keyPress(const std::string& key)
+	{
+		py::gil_scoped_release release;
+		m_ctx->controller().keyPress(key);
+	}
+
+	void inputText(const std::string& text)
+	{
+		py::gil_scoped_release release;
+		m_ctx->controller().inputText(text);
+	}
+
 	py::object matchTemplate(
 		const std::string& templatePath,
 		double threshold,
 		const py::object& methodObj,
 		const py::object& roiObj,
-		int baseWidth)
+		int baseWidth,
+		bool useMask,
+		bool grayscale)
 	{
 		ase::TemplateMatchOptions opts;
 		opts.threshold = threshold;
@@ -250,6 +331,8 @@ public:
 			? cv::TM_CCOEFF_NORMED
 			: ase::parseTemplateMatchMethod(pyToJson(methodObj), cv::TM_CCOEFF_NORMED);
 		opts.baseWidth = baseWidth >= 0 ? baseWidth : m_ctx->config().baseWidth;
+		opts.useMask = useMask;
+		opts.grayscale = grayscale;
 		if (!roiObj.is_none())
 		{
 			opts.roi = pyToJson(roiObj);
@@ -271,7 +354,9 @@ public:
 		const py::object& methodObj,
 		int minDistance,
 		const py::object& roiObj,
-		int baseWidth)
+		int baseWidth,
+		bool useMask,
+		bool grayscale)
 	{
 		ase::TemplateMatchOptions opts;
 		opts.threshold = threshold;
@@ -280,6 +365,8 @@ public:
 			: ase::parseTemplateMatchMethod(pyToJson(methodObj), cv::TM_CCOEFF_NORMED);
 		opts.minDistance = minDistance;
 		opts.baseWidth = baseWidth >= 0 ? baseWidth : m_ctx->config().baseWidth;
+		opts.useMask = useMask;
+		opts.grayscale = grayscale;
 		if (!roiObj.is_none())
 		{
 			opts.roi = pyToJson(roiObj);
@@ -298,6 +385,35 @@ public:
 			out.append(matchToPyDict(m));
 		}
 		return out;
+	}
+
+	py::object matchColor(
+		const std::vector<double>& lowerHsv,
+		const std::vector<double>& upperHsv,
+		double minRatio,
+		const py::object& roiObj)
+	{
+		if (lowerHsv.size() < 3 || upperHsv.size() < 3)
+		{
+			return py::none();
+		}
+		ase::ColorMatchOptions opts;
+		opts.lowerHsv = cv::Scalar(lowerHsv[0], lowerHsv[1], lowerHsv[2]);
+		opts.upperHsv = cv::Scalar(upperHsv[0], upperHsv[1], upperHsv[2]);
+		opts.minRatio = minRatio;
+		if (!roiObj.is_none())
+		{
+			opts.roi = pyToJson(roiObj);
+		}
+
+		std::optional<ase::MatchResult> res;
+		{
+			py::gil_scoped_release release;
+			cv::Mat frame = m_ctx->capture();
+			res = m_ctx->vision().matchColor(frame, opts);
+		}
+		if (!res) return py::none();
+		return matchToPyDict(*res);
 	}
 
 	py::list ocr(const py::object& roiObj, const std::string& ocrConfig)
@@ -347,7 +463,6 @@ public:
 		return matchToPyDict(*res);
 	}
 
-	// Capture a snapshot and compute mean pixel diff against previous snapshot for stability detection
 	void snapshotFrame(const std::string& slotName)
 	{
 		py::gil_scoped_release release;
@@ -408,6 +523,10 @@ private:
 
 void registerPythonAction(const std::string& name, py::function fn)
 {
+	{
+		std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+		g_pyActionNames.insert(name);
+	}
 	auto sharedFn = std::make_shared<py::function>(std::move(fn));
 	ase::ActionRegistry::global().registerAction(name, [sharedFn](ase::ExecutionContext& ctx, const nlohmann::json& step) {
 		py::gil_scoped_acquire gil;
@@ -452,6 +571,10 @@ void registerPythonAction(const std::string& name, py::function fn)
 
 void registerPythonRecognizer(const std::string& name, py::function fn)
 {
+	{
+		std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+		g_pyRecognizerNames.insert(name);
+	}
 	auto sharedFn = std::make_shared<py::function>(std::move(fn));
 	ase::ActionRegistry::global().registerRecognizer(
 		name,
@@ -471,6 +594,43 @@ void registerPythonRecognizer(const std::string& name, py::function fn)
 			m.label = d.contains("label") ? d["label"].cast<std::string>() : "";
 			return m;
 		});
+}
+
+void setEventCallback(const std::string& configPath, py::object callback)
+{
+	const std::string key = normalizeKey(configPath);
+	if (callback.is_none())
+	{
+		ase::EventBus::clearCallback(key);
+		std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+		g_pyEventKeys.erase(key);
+		return;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+		g_pyEventKeys.insert(key);
+	}
+	auto cbPtr = std::make_shared<py::object>(std::move(callback));
+	ase::EventBus::setCallback(key, [cbPtr](const ase::StepEvent& ev) {
+		py::gil_scoped_acquire gil;
+		try
+		{
+			(*cbPtr)(eventToPyDict(ev));
+		}
+		catch (const py::error_already_set&)
+		{
+			PyErr_Clear();
+		}
+	});
+}
+
+void clearEventCallback(const std::string& configPath)
+{
+	const std::string key = normalizeKey(configPath);
+	ase::EventBus::clearCallback(key);
+	std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+	g_pyEventKeys.erase(key);
 }
 
 void startCapture(const std::string& configPath, int fps)
@@ -506,6 +666,21 @@ bool isTaskRunning(const std::string& configPath)
 	return ase::FrameCache::isTaskRunning(normalizeKey(configPath));
 }
 
+void pauseTask(const std::string& configPath)
+{
+	ase::TaskControl::pause(normalizeKey(configPath));
+}
+
+void resumeTask(const std::string& configPath)
+{
+	ase::TaskControl::resume(normalizeKey(configPath));
+}
+
+bool isTaskPaused(const std::string& configPath)
+{
+	return ase::TaskControl::isPaused(normalizeKey(configPath));
+}
+
 bool runTask(
 	const std::string& taskFile,
 	const std::string& configPath,
@@ -517,6 +692,10 @@ bool runTask(
 
 	if (!logCallback.is_none())
 	{
+		{
+			std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+			g_pyLogKeys.insert(key);
+		}
 		auto cbPtr = std::make_shared<py::object>(logCallback);
 		ase::Logger::setCallback(key, [cbPtr](ase::LogLevel level, const std::string& msg) {
 			py::gil_scoped_acquire gil;
@@ -564,12 +743,58 @@ bool runTask(
 	{
 		ase::FrameCache::setTaskRunning(key, false);
 		ase::Logger::clearCallback(key);
+		std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+		g_pyLogKeys.erase(key);
 		throw;
 	}
 
 	ase::FrameCache::setTaskRunning(key, false);
 	ase::Logger::clearCallback(key);
+	{
+		std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+		g_pyLogKeys.erase(key);
+	}
 	return ok;
+}
+
+py::dict testStep(
+	const std::string& configPath,
+	const py::dict& stepDict,
+	const py::object& varsObj)
+{
+	const std::string key = normalizeKey(configPath);
+	const nlohmann::json stepJson = pyToJson(stepDict);
+	const nlohmann::json varsJson = varsObj.is_none() ? nlohmann::json::object() : pyToJson(varsObj);
+
+	SharedDevice* dev = getOrCreateDevice(key);
+	if (!dev || !dev->controller)
+	{
+		py::dict err;
+		err["ok"] = false;
+		err["matched"] = false;
+		err["error"] = "Device controller unavailable";
+		return err;
+	}
+
+	ase::OcrClientOptions ocrOpts;
+	ocrOpts.host = dev->config.ocrHost;
+	ocrOpts.port = dev->config.ocrPort;
+	ocrOpts.executablePath = dev->config.ocrExecutable;
+	ocrOpts.configName = dev->config.ocrConfig;
+	ocrOpts.autoStart = dev->config.ocrAutoStart;
+	auto ocr = ase::OcrServicePool::acquire(ocrOpts);
+
+	nlohmann::json result;
+	{
+		py::gil_scoped_release release;
+		ase::TaskEngine engine(dev->controller, dev->config, key, ocr);
+		result = engine.testStep(stepJson, varsJson);
+	}
+	if (result.is_object() && !result.contains("ok"))
+	{
+		result["ok"] = result.value("matched", false);
+	}
+	return jsonToPy(result).cast<py::dict>();
 }
 
 void requestStop(const std::string& configPath)
@@ -634,6 +859,17 @@ py::list listWindows(const std::string& targetChildClass)
 	return out;
 }
 
+bool setWindowStealthBackground(std::uint64_t hwnd, bool enable)
+{
+#ifdef _WIN32
+	return ase::Win32WindowController::setWindowStealthBackground(hwnd, enable);
+#else
+	(void)hwnd;
+	(void)enable;
+	return false;
+#endif
+}
+
 void shutdownAll()
 {
 	ase::TaskControl::requestStopAll();
@@ -649,6 +885,7 @@ void shutdownAll()
 		g_devices.clear();
 	}
 	ase::OcrServicePool::shutdownAll();
+	clearAllPythonCallbacks();
 }
 
 } // namespace
@@ -657,6 +894,11 @@ PYBIND11_MODULE(autoscript_engine, m)
 {
 	m.doc() = "Cross-platform (Windows + Ubuntu) C++17 automation engine bindings";
 
+	// Ensure all held py::function / py::object callbacks are released BEFORE Py_Finalize tears down the GIL
+	m.add_object("_cleanup", py::capsule([]() {
+		shutdownAll();
+	}));
+
 	py::class_<PyExecutionContext>(m, "ExecutionContext")
 		.def("screen_size", &PyExecutionContext::screenSize)
 		.def("click", &PyExecutionContext::click, py::arg("x"), py::arg("y"))
@@ -664,19 +906,30 @@ PYBIND11_MODULE(autoscript_engine, m)
 		.def("long_click", &PyExecutionContext::longClick, py::arg("x"), py::arg("y"), py::arg("duration_ms") = 1000)
 		.def("swipe", &PyExecutionContext::swipe, py::arg("x1"), py::arg("y1"), py::arg("x2"), py::arg("y2"), py::arg("duration_ms") = 300)
 		.def("drag", &PyExecutionContext::drag, py::arg("x1"), py::arg("y1"), py::arg("x2"), py::arg("y2"), py::arg("duration_ms") = 500)
+		.def("key_press", &PyExecutionContext::keyPress, py::arg("key"))
+		.def("input_text", &PyExecutionContext::inputText, py::arg("text"))
 		.def("match_template", &PyExecutionContext::matchTemplate,
 			py::arg("template_path"),
 			py::arg("threshold") = 0.89,
 			py::arg("method") = py::none(),
 			py::arg("roi") = py::none(),
-			py::arg("base_width") = -1)
+			py::arg("base_width") = -1,
+			py::arg("use_mask") = false,
+			py::arg("grayscale") = false)
 		.def("match_template_multi", &PyExecutionContext::matchTemplateMulti,
 			py::arg("template_path"),
 			py::arg("threshold") = 0.89,
 			py::arg("method") = py::none(),
 			py::arg("min_distance") = 24,
 			py::arg("roi") = py::none(),
-			py::arg("base_width") = -1)
+			py::arg("base_width") = -1,
+			py::arg("use_mask") = false,
+			py::arg("grayscale") = false)
+		.def("match_color", &PyExecutionContext::matchColor,
+			py::arg("lower_hsv"),
+			py::arg("upper_hsv"),
+			py::arg("min_ratio") = 0.05,
+			py::arg("roi") = py::none())
 		.def("ocr", &PyExecutionContext::ocr, py::arg("roi") = py::none(), py::arg("ocr_config") = "")
 		.def("wait_resolve_recognizer", &PyExecutionContext::waitResolveRecognizer,
 			py::arg("recognizer"), py::arg("timeout_ms") = 5000, py::arg("interval_ms") = 500)
@@ -693,11 +946,21 @@ PYBIND11_MODULE(autoscript_engine, m)
 	m.def("list_actions", []() { return ase::ActionRegistry::global().listActions(); });
 	m.def("list_recognizers", []() { return ase::ActionRegistry::global().listRecognizers(); });
 
+	m.def("set_event_callback", &setEventCallback, py::arg("config_path"), py::arg("callback"));
+	m.def("clear_event_callback", &clearEventCallback, py::arg("config_path"));
+
 	m.def("run_task", &runTask,
 		py::arg("task_file"),
 		py::arg("config_path") = "configs/config.json",
 		py::arg("entry") = "",
 		py::arg("log_callback") = py::none());
+	m.def("test_step", &testStep,
+		py::arg("config_path") = "configs/config.json",
+		py::arg("step") = py::dict(),
+		py::arg("vars") = py::none());
+	m.def("pause_task", &pauseTask, py::arg("config_path") = "configs/config.json");
+	m.def("resume_task", &resumeTask, py::arg("config_path") = "configs/config.json");
+	m.def("is_task_paused", &isTaskPaused, py::arg("config_path") = "configs/config.json");
 	m.def("request_stop", &requestStop, py::arg("config_path") = "configs/config.json");
 	m.def("request_stop_all", &requestStopAll);
 
@@ -717,5 +980,6 @@ PYBIND11_MODULE(autoscript_engine, m)
 
 	m.def("list_windows", &listWindows, py::arg("target_child_class") = "");
 	m.def("supported_backends", &ase::ControllerFactory::supportedBackends);
+	m.def("set_window_stealth_background", &setWindowStealthBackground, py::arg("hwnd"), py::arg("enable"));
 	m.def("shutdown", &shutdownAll);
 }

@@ -1,6 +1,7 @@
 #include "ase/ExecutionContext.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -9,12 +10,34 @@
 
 #include <opencv2/imgcodecs.hpp>
 
+#include "ase/EventBus.hpp"
 #include "ase/Logger.hpp"
 #include "ase/TaskControl.hpp"
 #include "ase/TaskEngine.hpp"
 
 namespace ase
 {
+
+namespace
+{
+std::string sanitizeFilename(const std::string& raw)
+{
+	std::string out;
+	out.reserve(raw.size());
+	for (unsigned char c : raw)
+	{
+		if (std::isalnum(c) || c == '-' || c == '_')
+		{
+			out.push_back(static_cast<char>(c));
+		}
+		else
+		{
+			out.push_back('_');
+		}
+	}
+	return out.empty() ? "step" : out;
+}
+} // namespace
 
 ExecutionContext::ExecutionContext(
 	TaskEngine& engine,
@@ -34,7 +57,12 @@ ExecutionContext::ExecutionContext(
 
 cv::Mat ExecutionContext::capture()
 {
-	return m_controller.captureScreen();
+	cv::Mat frame = m_controller.captureScreen();
+	if (!frame.empty())
+	{
+		m_lastCapture = frame;
+	}
+	return frame;
 }
 
 cv::Size ExecutionContext::screenSize()
@@ -50,13 +78,6 @@ std::optional<MatchResult> ExecutionContext::resolveRecognizer(const nlohmann::j
 	}
 
 	const std::string type = recognizerSpec.value("type", std::string("template"));
-	auto handler = m_engine.findRecognizer(type);
-	if (!handler)
-	{
-		logError("Unknown recognizer type: " + type);
-		return std::nullopt;
-	}
-
 	cv::Mat frame;
 	if (type != "direct")
 	{
@@ -68,7 +89,70 @@ std::optional<MatchResult> ExecutionContext::resolveRecognizer(const nlohmann::j
 		}
 	}
 
-	return handler(*this, recognizerSpec, frame);
+	return resolveRecognizer(recognizerSpec, frame);
+}
+
+std::optional<MatchResult> ExecutionContext::resolveRecognizer(
+	const nlohmann::json& recognizerSpec,
+	const cv::Mat& frame)
+{
+	if (!recognizerSpec.is_object())
+	{
+		return std::nullopt;
+	}
+
+	const std::string type = recognizerSpec.value("type", std::string("template"));
+	auto handler = m_engine.findRecognizer(type);
+	if (!handler)
+	{
+		logError("Unknown recognizer type: " + type);
+		return std::nullopt;
+	}
+
+	if (type != "direct" && frame.empty())
+	{
+		logWarn("Empty frame provided for recognizer: " + type);
+		return std::nullopt;
+	}
+
+	auto match = handler(*this, recognizerSpec, frame);
+
+	const bool invert = recognizerSpec.value("invert", false);
+	if (invert)
+	{
+		if (match.has_value())
+		{
+			match = std::nullopt;
+		}
+		else
+		{
+			MatchResult inverted;
+			inverted.center = cv::Point(0, 0);
+			inverted.bounds = cv::Rect(0, 0, 0, 0);
+			inverted.score = 1.0;
+			inverted.label = "inverted:" + type;
+			match = inverted;
+		}
+	}
+
+	if (match.has_value())
+	{
+		m_lastMatch = match;
+		m_state["_lastMatch"] = {
+			{ "x", match->center.x },
+			{ "y", match->center.y },
+			{ "score", match->score },
+			{ "label", match->label },
+			{ "bounds", {
+				{ "x", match->bounds.x },
+				{ "y", match->bounds.y },
+				{ "w", match->bounds.width },
+				{ "h", match->bounds.height }
+			} }
+		};
+	}
+
+	return match;
 }
 
 std::optional<MatchResult> ExecutionContext::waitResolveRecognizer(
@@ -81,7 +165,7 @@ std::optional<MatchResult> ExecutionContext::waitResolveRecognizer(
 
 	while (true)
 	{
-		if (shouldStop())
+		if (!waitIfPaused())
 		{
 			return std::nullopt;
 		}
@@ -117,9 +201,23 @@ bool ExecutionContext::shouldStop() const
 	return TaskControl::shouldStop(m_instanceKey);
 }
 
+bool ExecutionContext::waitIfPaused() const
+{
+	return TaskControl::waitIfPaused(m_instanceKey);
+}
+
 bool ExecutionContext::sleepMs(int durationMs) const
 {
 	return TaskControl::sleepInterruptible(m_instanceKey, durationMs);
+}
+
+void ExecutionContext::emitEvent(StepEvent event) const
+{
+	if (event.instanceKey.empty())
+	{
+		event.instanceKey = m_instanceKey;
+	}
+	EventBus::emit(event);
 }
 
 void ExecutionContext::logDebug(const std::string& msg) const
@@ -154,9 +252,53 @@ void ExecutionContext::saveDebugScreenshot(const cv::Mat& frame, const std::stri
 	std::filesystem::create_directories(dir, ec);
 
 	std::ostringstream oss;
-	oss << std::setw(4) << std::setfill('0') << m_screenshotCounter++ << "_" << tag << ".png";
+	oss << std::setw(4) << std::setfill('0') << m_screenshotCounter++ << "_" << sanitizeFilename(tag) << ".png";
 	const std::filesystem::path file = dir / oss.str();
 	cv::imwrite(file.string(), frame);
+}
+
+std::string ExecutionContext::saveFailureDiagnostic(
+	const cv::Mat& frame,
+	const std::string& stepId,
+	const nlohmann::json& recognizerSpec)
+{
+	if (!m_config.saveFailureSnapshots || frame.empty())
+	{
+		return {};
+	}
+
+	std::error_code ec;
+	const std::filesystem::path dir = std::filesystem::path(m_config.artifactsDir) / "failures";
+	std::filesystem::create_directories(dir, ec);
+
+	nlohmann::json roiJson = nlohmann::json::object();
+	std::string label = "FAIL " + stepId;
+	if (recognizerSpec.is_object())
+	{
+		if (recognizerSpec.contains("roi") && recognizerSpec["roi"].is_object())
+		{
+			roiJson = recognizerSpec["roi"];
+		}
+		if (recognizerSpec.contains("type") && recognizerSpec["type"].is_string())
+		{
+			label += " (" + recognizerSpec["type"].get<std::string>() + ")";
+		}
+	}
+
+	cv::Mat annotated = VisionEngine::renderDiagnosticOverlay(frame, roiJson, std::nullopt, label);
+	if (annotated.empty())
+	{
+		return {};
+	}
+
+	std::ostringstream oss;
+	oss << std::setw(4) << std::setfill('0') << m_failureCounter++ << "_" << sanitizeFilename(stepId) << ".png";
+	const std::filesystem::path file = dir / oss.str();
+	if (!cv::imwrite(file.string(), annotated))
+	{
+		return {};
+	}
+	return file.string();
 }
 
 int ExecutionContext::resolveX(const nlohmann::json& val, int screenW) const

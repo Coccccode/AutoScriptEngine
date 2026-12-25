@@ -1,0 +1,299 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/AutoScriptEngine/schemas/config.schema.json",
+  "title": "AutoScriptEngine Instance Configuration",
+  "description": "Per-instance device, capture, input, OCR, runtime, playlist, and schedule configuration (configs/*.json).",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional path or URI to this JSON Schema for editor IntelliSense and validation."
+    },
+    "instanceName": {
+      "type": "string",
+      "minLength": 1,
+      "default": "Instance 1",
+      "description": "Display name of this automation instance."
+    },
+    "controlMode": {
+      "type": "string",
+      "enum": ["adb", "window", "ADB", "WINDOW"],
+      "default": "adb",
+      "description": "Primary control transport: `adb` (Android/emulator ADB) or `window` (desktop window capture/input)."
+    },
+    "controlType": {
+      "description": "Legacy alias for `controlMode` (0 = adb, 1 = window, or string).",
+      "oneOf": [
+        { "type": "integer", "enum": [0, 1] },
+        { "type": "string", "enum": ["adb", "window", "ADB", "WINDOW"] }
+      ]
+    },
+    "captureBackend": {
+      "type": "string",
+      "enum": ["auto", "wgc", "gdi", "x11", "wayland", "adb"],
+      "default": "auto",
+      "description": "Screen capture backend (`auto` selects platform default: `wgc` on Windows, `x11` on Linux, `adb` in ADB mode)."
+    },
+    "inputMode": {
+      "type": "string",
+      "enum": ["send_message", "post_message", "send_input"],
+      "default": "send_message",
+      "description": "Win32 window input injection mode (`send_message`, `post_message`, or foreground `send_input`)."
+    },
+    "windowName": {
+      "type": "string",
+      "default": "",
+      "description": "Target window title substring for desktop window mode."
+    },
+    "windowTitle": {
+      "type": "string",
+      "description": "Alias for `windowName`."
+    },
+    "targetWindowName": {
+      "type": "string",
+      "default": "",
+      "description": "Optional child window class name on Windows (e.g. emulator render child window)."
+    },
+    "targetWindowClass": {
+      "type": "string",
+      "description": "Alias for `targetWindowName`."
+    },
+    "adbPath": {
+      "type": "string",
+      "default": "adb",
+      "description": "Path to the `adb` executable."
+    },
+    "deviceSerial": {
+      "type": "string",
+      "default": "",
+      "description": "ADB device serial (e.g. `127.0.0.1:5555`). Leave empty to use the default connected device."
+    },
+    "adbPersistentShell": {
+      "type": "boolean",
+      "default": true,
+      "description": "Keep a persistent `adb shell` process open for low-latency input commands."
+    },
+    "device": {
+      "description": "Bound device handle/metadata discovered by the UI or null when unbound.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": ["window", "adb"],
+              "description": "Discovered device type."
+            },
+            "hwnd": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Win32 HWND or X11 Window ID."
+            },
+            "window_id": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Linux X11 Window ID."
+            },
+            "target_hwnd": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Optional Win32 child HWND."
+            },
+            "title": {
+              "type": "string",
+              "description": "Captured window title."
+            },
+            "class": {
+              "type": "string",
+              "description": "Top-level window class name."
+            },
+            "target_class": {
+              "type": "string",
+              "description": "Child window class name."
+            },
+            "serial": {
+              "type": "string",
+              "description": "ADB serial number."
+            }
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "ocr": {
+      "type": "object",
+      "description": "PaddleOCR HTTP service settings.",
+      "properties": {
+        "host": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "description": "OCR service hostname or IP address."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 8888,
+          "description": "OCR service TCP port."
+        },
+        "executable": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to local PaddleOCR server executable for auto-start."
+        },
+        "config": {
+          "type": "string",
+          "default": "config_chinese.txt",
+          "description": "Default OCR model/language config filename."
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically start the local OCR service when not already listening."
+        }
+      },
+      "additionalProperties": false
+    },
+    "ocrHost": { "type": "string", "description": "Flat legacy alias for `ocr.host`." },
+    "ocrPort": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Flat legacy alias for `ocr.port`." },
+    "ocrExecutable": { "type": "string", "description": "Flat legacy alias for `ocr.executable`." },
+    "ocrConfig": { "type": "string", "description": "Flat legacy alias for `ocr.config`." },
+    "ocrAutoStart": { "type": "boolean", "description": "Flat legacy alias for `ocr.autoStart`." },
+    "baseWidth": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 1280,
+      "description": "Reference capture width for template scaling (0 disables scaling)."
+    },
+    "captureFps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 240,
+      "default": 30,
+      "description": "Target frames per second for the background CaptureService."
+    },
+    "debugSaveScreenshots": {
+      "type": "boolean",
+      "default": false,
+      "description": "Save screenshots after actions for debugging."
+    },
+    "saveFailureSnapshots": {
+      "type": "boolean",
+      "default": true,
+      "description": "Automatically capture and save failure/timeout snapshots into `artifactsDir`."
+    },
+    "humanizeInput": {
+      "type": "boolean",
+      "default": true,
+      "description": "Add subtle human-like coordinate jitter, curve interpolation, and timing variation to clicks/swipes."
+    },
+    "artifactsDir": {
+      "type": "string",
+      "default": "artifacts",
+      "description": "Directory for debug screenshots, failure snapshots, and run artifacts."
+    },
+    "taskFile": {
+      "type": "string",
+      "default": "start.json",
+      "description": "Default task file (relative to `tasks/` or absolute path) selected in the UI."
+    },
+    "runTaskName": {
+      "type": "string",
+      "default": "",
+      "description": "Optional entry step override when launching `taskFile`."
+    },
+    "playlist": {
+      "type": "array",
+      "description": "Ordered sequence of tasks to run back-to-back in playlist mode.",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string",
+            "minLength": 1,
+            "description": "Task filename (e.g. `start.json`)."
+          },
+          {
+            "type": "object",
+            "required": ["taskFile"],
+            "properties": {
+              "name": { "type": "string", "description": "Optional label for this playlist entry." },
+              "taskFile": { "type": "string", "minLength": 1, "description": "Task file path or name in `tasks/`." },
+              "entry": { "type": "string", "default": "", "description": "Optional entry step override." },
+              "repeat": { "type": "integer", "minimum": 1, "default": 1, "description": "Number of repetitions." },
+              "enabled": { "type": "boolean", "default": true, "description": "Whether to execute this playlist item." },
+              "continueOnFailure": { "type": "boolean", "default": false, "description": "Continue to the next playlist item if this task fails." }
+            },
+            "additionalProperties": true
+          }
+        ]
+      }
+    },
+    "schedule": {
+      "description": "Optional recurring or time-based task execution schedule.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "$ref": "#/definitions/scheduleConfig"
+        },
+        {
+          "type": "array",
+          "items": { "$ref": "#/definitions/scheduleRule" }
+        }
+      ]
+    }
+  },
+  "definitions": {
+    "scheduleRule": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Rule name." },
+        "enabled": { "type": "boolean", "default": true },
+        "taskFile": { "type": "string", "description": "Task file to trigger (empty uses instance `taskFile` or `playlist`)." },
+        "entry": { "type": "string", "default": "" },
+        "cron": { "type": "string", "description": "5-field cron expression, e.g. `0 8 * * *`." },
+        "intervalMinutes": { "type": "number", "exclusiveMinimum": 0, "description": "Run periodically every N minutes." },
+        "runAt": {
+          "oneOf": [
+            { "type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$" },
+            {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$" }
+            }
+          ],
+          "description": "Daily HH:MM trigger time(s) in 24-hour format."
+        },
+        "daysOfWeek": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0, "maximum": 6 },
+          "uniqueItems": true,
+          "description": "Days of week (0=Sunday..6=Saturday)."
+        }
+      },
+      "additionalProperties": true
+    },
+    "scheduleConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "cron": { "type": "string", "description": "5-field cron expression." },
+        "intervalMinutes": { "type": "number", "exclusiveMinimum": 0 },
+        "runAt": {
+          "oneOf": [
+            { "type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$" },
+            {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$" }
+            }
+          ]
+        },
+        "rules": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/scheduleRule" }
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <string>
-#include <utility>
 
 #include <opencv2/core.hpp>
 
@@ -22,6 +21,10 @@ public:
 	virtual void longClick(int x, int y, int durationMs = 1000) = 0;
 	virtual void swipe(int x1, int y1, int x2, int y2, int durationMs = 300) = 0;
 	virtual void drag(int x1, int y1, int x2, int y2, int durationMs = 500) = 0;
+
+	// Keyboard & text input (cross-platform: ADB keyevent/text, Win32 VK, Linux XTest/ydotool)
+	virtual void keyPress(const std::string& /*key*/) {}
+	virtual void inputText(const std::string& /*text*/) {}
 
 	virtual cv::Size screenSize() = 0;
 	int screenWidth() { return screenSize().width; }

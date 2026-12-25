@@ -16,6 +16,7 @@ struct StopState
 	std::mutex mutex;
 	std::condition_variable cv;
 	bool stopRequested = false;
+	bool paused = false;
 };
 
 std::mutex g_statesMutex;
@@ -56,8 +57,9 @@ void TaskControl::requestStopAll()
 		std::lock_guard<std::mutex> lock(g_statesMutex);
 		snapshot = g_states;
 	}
-	for (const auto& [_, state] : snapshot)
+	for (const auto& kv : snapshot)
 	{
+		const auto& state = kv.second;
 		if (!state) continue;
 		{
 			std::lock_guard<std::mutex> lock(state->mutex);
@@ -70,8 +72,12 @@ void TaskControl::requestStopAll()
 void TaskControl::resetStop(const std::string& instanceKey)
 {
 	auto state = getState(instanceKey);
-	std::lock_guard<std::mutex> lock(state->mutex);
-	state->stopRequested = false;
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		state->stopRequested = false;
+		state->paused = false;
+	}
+	state->cv.notify_all();
 }
 
 bool TaskControl::shouldStop(const std::string& instanceKey)
@@ -79,6 +85,43 @@ bool TaskControl::shouldStop(const std::string& instanceKey)
 	auto state = getState(instanceKey);
 	std::lock_guard<std::mutex> lock(state->mutex);
 	return state->stopRequested;
+}
+
+void TaskControl::pause(const std::string& instanceKey)
+{
+	auto state = getState(instanceKey);
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		state->paused = true;
+	}
+	state->cv.notify_all();
+}
+
+void TaskControl::resume(const std::string& instanceKey)
+{
+	auto state = getState(instanceKey);
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		state->paused = false;
+	}
+	state->cv.notify_all();
+}
+
+bool TaskControl::isPaused(const std::string& instanceKey)
+{
+	auto state = getState(instanceKey);
+	std::lock_guard<std::mutex> lock(state->mutex);
+	return state->paused;
+}
+
+bool TaskControl::waitIfPaused(const std::string& instanceKey)
+{
+	auto state = getState(instanceKey);
+	std::unique_lock<std::mutex> lock(state->mutex);
+	state->cv.wait(lock, [&] {
+		return state->stopRequested || !state->paused;
+	});
+	return !state->stopRequested;
 }
 
 bool TaskControl::sleepInterruptible(const std::string& instanceKey, int durationMs)

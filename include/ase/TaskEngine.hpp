@@ -1,9 +1,11 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -39,6 +41,16 @@ public:
 		const std::string& entryOverride = "",
 		int depth = 0);
 
+	// Resolves "$vars" and runs a single step's recognizer once against a fresh capture
+	nlohmann::json testStep(
+		const nlohmann::json& stepJson,
+		const nlohmann::json& vars = nlohmann::json::object());
+
+	// Global programmatic watchdogs / interceptors
+	void addWatchdog(const nlohmann::json& watchdogSpec);
+	void clearWatchdogs();
+	void setWatchdogIntervalSteps(int intervalSteps);
+
 	// Resolves "$vars.<key>" references in step definitions
 	static nlohmann::json resolveVars(const nlohmann::json& node, const nlohmann::json& vars);
 
@@ -52,6 +64,21 @@ public:
 	IController& controller() { return *m_controller; }
 
 private:
+	struct ActiveWatchdog
+	{
+		std::string name;
+		nlohmann::json spec;
+		int cooldownMs = 2000;
+		int priority = 0;
+		bool hasTriggered = false;
+		std::chrono::steady_clock::time_point lastTriggered{};
+	};
+
+	bool runWatchdogs(
+		const std::string& taskName,
+		const std::string& currentStepId,
+		std::vector<ActiveWatchdog>& watchdogs);
+
 	static constexpr int kMaxNestingDepth = 16;
 	static constexpr int kDefaultMaxIterations = 2000;
 
@@ -62,6 +89,8 @@ private:
 	std::string m_instanceKey;
 	ActionRegistry* m_localRegistry = nullptr;
 	std::unique_ptr<ExecutionContext> m_context;
+	std::vector<nlohmann::json> m_globalWatchdogs;
+	int m_watchdogIntervalSteps = 5;
 };
 
 } // namespace ase

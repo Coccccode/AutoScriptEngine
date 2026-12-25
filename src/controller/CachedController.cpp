@@ -71,6 +71,16 @@ void CachedController::drag(int x1, int y1, int x2, int y2, int durationMs)
 	if (m_inner) m_inner->drag(x1, y1, x2, y2, durationMs);
 }
 
+void CachedController::keyPress(const std::string& key)
+{
+	if (m_inner) m_inner->keyPress(key);
+}
+
+void CachedController::inputText(const std::string& text)
+{
+	if (m_inner) m_inner->inputText(text);
+}
+
 cv::Size CachedController::screenSize()
 {
 	cv::Mat cached;

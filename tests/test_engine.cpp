@@ -1,17 +1,24 @@
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "ase/ActionRegistry.hpp"
 #include "ase/ControllerFactory.hpp"
+#include "ase/EventBus.hpp"
 #include "ase/FrameCache.hpp"
 #include "ase/IController.hpp"
 #include "ase/IOcrEngine.hpp"
@@ -29,6 +36,10 @@ public:
 	cv::Mat frame;
 	std::vector<cv::Point> clicks;
 	std::vector<std::tuple<int, int, int, int, int>> swipes;
+	std::vector<std::string> keysPressed;
+	std::vector<std::string> textsInput;
+	std::function<void(int, int)> onClick;
+	std::function<cv::Mat()> onCapture;
 
 	explicit MockController(cv::Mat img)
 		: frame(std::move(img))
@@ -37,12 +48,31 @@ public:
 
 	std::string backendName() const override { return "mock"; }
 	bool isConnected() const override { return true; }
-	cv::Mat captureScreen() override { return frame.clone(); }
-	void click(int x, int y) override { clicks.emplace_back(x, y); }
-	void doubleClick(int x, int y) override { clicks.emplace_back(x, y); clicks.emplace_back(x, y); }
-	void longClick(int x, int y, int) override { clicks.emplace_back(x, y); }
+	cv::Mat captureScreen() override
+	{
+		if (onCapture) return onCapture();
+		return frame.clone();
+	}
+	void click(int x, int y) override
+	{
+		clicks.emplace_back(x, y);
+		if (onClick) onClick(x, y);
+	}
+	void doubleClick(int x, int y) override
+	{
+		clicks.emplace_back(x, y);
+		clicks.emplace_back(x, y);
+		if (onClick) onClick(x, y);
+	}
+	void longClick(int x, int y, int) override
+	{
+		clicks.emplace_back(x, y);
+		if (onClick) onClick(x, y);
+	}
 	void swipe(int x1, int y1, int x2, int y2, int dur) override { swipes.emplace_back(x1, y1, x2, y2, dur); }
 	void drag(int x1, int y1, int x2, int y2, int dur) override { swipes.emplace_back(x1, y1, x2, y2, dur); }
+	void keyPress(const std::string& key) override { keysPressed.push_back(key); }
+	void inputText(const std::string& text) override { textsInput.push_back(text); }
 	cv::Size screenSize() override { return frame.size(); }
 };
 
@@ -98,6 +128,12 @@ void testVisionRoiScalingAndMultiMatch()
 	auto multi = vision.matchTemplateMulti(frame, baseTpl, opts);
 	assert(multi.size() == 2);
 
+	// Verify grayscale option
+	ase::TemplateMatchOptions grayOpts = opts;
+	grayOpts.grayscale = true;
+	auto grayMatch = vision.matchTemplate(frame, baseTpl, grayOpts);
+	assert(grayMatch.has_value());
+
 	// Verify TM_SQDIFF_NORMED (lower-is-better)
 	ase::TemplateMatchOptions sqOpts = opts;
 	sqOpts.matchMethod = cv::TM_SQDIFF_NORMED;
@@ -111,7 +147,226 @@ void testVisionRoiScalingAndMultiMatch()
 	cv::Mat white(1080, 1920, CV_8UC3, cv::Scalar(255, 255, 255));
 	assert(ase::VisionEngine::frameDiff(frame, white) > 200.0);
 
+	// Verify diagnostic overlay rendering
+	cv::Mat overlayOk = ase::VisionEngine::renderDiagnosticOverlay(frame, opts.roi, single, "step_ok");
+	assert(!overlayOk.empty() && overlayOk.size() == frame.size());
+	cv::Mat overlayMiss = ase::VisionEngine::renderDiagnosticOverlay(frame, opts.roi, std::nullopt, "step_miss");
+	assert(!overlayMiss.empty() && overlayMiss.size() == frame.size());
+
 	std::cout << "[PASS] testVisionRoiScalingAndMultiMatch\n";
+}
+
+void testAlphaMaskTemplateMatch()
+{
+	// Create a busy checkerboard background
+	cv::Mat frame(300, 400, CV_8UC3, cv::Scalar(20, 20, 20));
+	for (int y = 0; y < frame.rows; y += 10)
+	{
+		for (int x = 0; x < frame.cols; x += 10)
+		{
+			if (((x / 10) + (y / 10)) % 2 == 0)
+			{
+				cv::rectangle(frame, cv::Rect(x, y, 10, 10), cv::Scalar(180, 90, 40), cv::FILLED);
+			}
+		}
+	}
+
+	// Draw a distinctive bright yellow circle at (200, 150) radius 16
+	const cv::Point targetCenter(200, 150);
+	cv::circle(frame, targetCenter, 16, cv::Scalar(30, 230, 240), cv::FILLED);
+	cv::circle(frame, targetCenter, 8, cv::Scalar(240, 40, 40), cv::FILLED);
+
+	// Build a 40x40 RGBA template whose transparent corners contain bright magenta noise
+	// so unmasked matching would be disturbed, while alpha-masked matching ignores corners.
+	cv::Mat rgbaTpl(40, 40, CV_8UC4, cv::Scalar(255, 0, 255, 0));
+	cv::circle(rgbaTpl, cv::Point(20, 20), 16, cv::Scalar(30, 230, 240, 255), cv::FILLED);
+	cv::circle(rgbaTpl, cv::Point(20, 20), 8, cv::Scalar(240, 40, 40, 255), cv::FILLED);
+
+	const auto tmpPath = std::filesystem::temp_directory_path() / "ase_test_alpha_tpl.png";
+	assert(cv::imwrite(tmpPath.string(), rgbaTpl));
+
+	ase::VisionEngine vision;
+	ase::TemplateMatchOptions opts;
+	opts.baseWidth = 0; // disable scaling
+	opts.useMask = true;
+	opts.matchMethod = cv::TM_CCORR_NORMED;
+	opts.threshold = 0.95;
+
+	auto res = vision.matchTemplate(frame, tmpPath.string(), opts);
+	assert(res.has_value());
+	assert(std::abs(res->center.x - targetCenter.x) <= 2);
+	assert(std::abs(res->center.y - targetCenter.y) <= 2);
+
+	// Also verify TM_SQDIFF with mask
+	ase::TemplateMatchOptions sqOpts = opts;
+	sqOpts.matchMethod = cv::TM_SQDIFF;
+	sqOpts.threshold = 10000.0;
+	auto sqRes = vision.matchTemplate(frame, tmpPath.string(), sqOpts);
+	assert(sqRes.has_value());
+	assert(std::abs(sqRes->center.x - targetCenter.x) <= 2);
+	assert(std::abs(sqRes->center.y - targetCenter.y) <= 2);
+
+	// Graceful fallback when method does not support mask (must not throw)
+	ase::TemplateMatchOptions fallbackOpts = opts;
+	fallbackOpts.matchMethod = cv::TM_CCOEFF_NORMED;
+	fallbackOpts.threshold = 0.1;
+	(void)vision.matchTemplate(frame, tmpPath.string(), fallbackOpts);
+
+	std::error_code ec;
+	std::filesystem::remove(tmpPath, ec);
+	std::cout << "[PASS] testAlphaMaskTemplateMatch\n";
+}
+
+void testColorHsvAndPixelAndInvertRecognizers()
+{
+	cv::Mat frame(400, 600, CV_8UC3, cv::Scalar(15, 15, 15));
+	// Pure green block (BGR: 0, 255, 0 -> HSV: H=60, S=255, V=255) at (100, 100, 100, 100)
+	cv::rectangle(frame, cv::Rect(100, 100, 100, 100), cv::Scalar(0, 255, 0), cv::FILLED);
+	// Pure red block (BGR: 0, 0, 255 -> HSV: H=0, S=255, V=255) at (400, 200, 80, 80)
+	cv::rectangle(frame, cv::Rect(400, 200, 80, 80), cv::Scalar(0, 0, 255), cv::FILLED);
+
+	ase::VisionEngine vision;
+	ase::ColorMatchOptions colorOpts;
+	colorOpts.lowerHsv = cv::Scalar(45, 180, 180);
+	colorOpts.upperHsv = cv::Scalar(75, 255, 255);
+	colorOpts.minRatio = 0.20;
+	colorOpts.roi = nlohmann::json{ { "x", 50 }, { "y", 50 }, { "w", 200 }, { "h", 200 }, { "unit", "px" } };
+
+	auto colorRes = vision.matchColor(frame, colorOpts);
+	assert(colorRes.has_value());
+	assert(std::abs(colorRes->center.x - 150) <= 2);
+	assert(std::abs(colorRes->center.y - 150) <= 2);
+	assert(colorRes->score >= 0.24 && colorRes->score <= 0.26); // 10000 / 40000 = 0.25
+
+	// Hue wrap-around test for red
+	ase::ColorMatchOptions redOpts;
+	redOpts.lowerHsv = cv::Scalar(170, 180, 180);
+	redOpts.upperHsv = cv::Scalar(10, 255, 255);
+	redOpts.minRatio = 0.02;
+	auto redRes = vision.matchColor(frame, redOpts);
+	assert(redRes.has_value());
+	assert(std::abs(redRes->center.x - 440) <= 2);
+	assert(std::abs(redRes->center.y - 240) <= 2);
+
+	// Test color, pixel, and invert via ExecutionContext
+	auto ctrl = std::make_shared<MockController>(frame);
+	ase::InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	ase::TaskControl::resetStop("color_pixel_inst");
+	ase::TaskEngine engine(ctrl, cfg, "color_pixel_inst");
+
+	const nlohmann::json colorSpec = {
+		{ "type", "color" },
+		{ "lower", { 45, 180, 180 } },
+		{ "upper", { 75, 255, 255 } },
+		{ "minRatio", 0.03 }
+	};
+	auto recColor = engine.context().resolveRecognizer(colorSpec);
+	assert(recColor.has_value());
+	assert(engine.context().state().contains("_lastMatch"));
+
+	// Pixel recognizer: check green point (150, 150) RGB(0,255,0) and red point (440, 240) RGB(255,0,0)
+	const nlohmann::json pixelSpec = {
+		{ "type", "pixel" },
+		{ "matchAll", true },
+		{ "points", {
+			{ { "x", 150 }, { "y", 150 }, { "rgb", { 0, 255, 0 } }, { "tolerance", 10 } },
+			{ { "x", 440 }, { "y", 240 }, { "rgb", { 255, 0, 0 } }, { "tolerance", 10 } }
+		} }
+	};
+	auto recPixel = engine.context().resolveRecognizer(pixelSpec);
+	assert(recPixel.has_value());
+	assert(recPixel->score == 1.0);
+
+	// Pixel mismatch fails, and with invert=true succeeds!
+	const nlohmann::json bluePixelSpec = {
+		{ "type", "pixel" },
+		{ "points", {
+			{ { "x", 150 }, { "y", 150 }, { "rgb", { 0, 0, 255 } }, { "tolerance", 10 } }
+		} }
+	};
+	assert(!engine.context().resolveRecognizer(bluePixelSpec).has_value());
+
+	nlohmann::json invertedBlue = bluePixelSpec;
+	invertedBlue["invert"] = true;
+	auto invMatch = engine.context().resolveRecognizer(invertedBlue);
+	assert(invMatch.has_value());
+	assert(invMatch->center == cv::Point(0, 0));
+	assert(invMatch->score == 1.0);
+
+	// Inverting a matching recognizer returns nullopt
+	nlohmann::json invertedGreen = pixelSpec;
+	invertedGreen["invert"] = true;
+	assert(!engine.context().resolveRecognizer(invertedGreen).has_value());
+
+	std::cout << "[PASS] testColorHsvAndPixelAndInvertRecognizers\n";
+}
+
+void testCompositeRecognizer()
+{
+	cv::Mat frame(400, 600, CV_8UC3, cv::Scalar(10, 10, 10));
+	// Green square
+	cv::rectangle(frame, cv::Rect(50, 50, 80, 80), cv::Scalar(0, 255, 0), cv::FILLED);
+	// Blue square (BGR: 255, 0, 0 -> HSV: H=120)
+	cv::rectangle(frame, cv::Rect(300, 100, 80, 80), cv::Scalar(255, 0, 0), cv::FILLED);
+
+	auto ctrl = std::make_shared<MockController>(frame);
+	ase::InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	ase::TaskControl::resetStop("comp_inst");
+	ase::TaskEngine engine(ctrl, cfg, "comp_inst");
+
+	const nlohmann::json greenRec = {
+		{ "type", "color" }, { "lower", { 50, 200, 200 } }, { "upper", { 70, 255, 255 } }, { "minRatio", 0.02 }
+	};
+	const nlohmann::json blueRec = {
+		{ "type", "color" }, { "lower", { 110, 200, 200 } }, { "upper", { 130, 255, 255 } }, { "minRatio", 0.02 }
+	};
+	const nlohmann::json redRec = {
+		{ "type", "color" }, { "lower", { 170, 200, 200 } }, { "upper", { 10, 255, 255 } }, { "minRatio", 0.02 }
+	};
+
+	// allOf(green, blue) + not(red) -> MATCH
+	const nlohmann::json compOk = {
+		{ "type", "composite" },
+		{ "allOf", { greenRec, blueRec } },
+		{ "not", redRec }
+	};
+	auto m1 = engine.context().resolveRecognizer(compOk);
+	assert(m1.has_value());
+	assert(std::abs(m1->center.x - 90) <= 2); // primary target is green square center
+
+	// allOf(green, red) -> FAIL
+	const nlohmann::json compFailAll = {
+		{ "type", "composite" },
+		{ "allOf", { greenRec, redRec } }
+	};
+	assert(!engine.context().resolveRecognizer(compFailAll).has_value());
+
+	// anyOf(red, blue) -> MATCH (returns blue center)
+	const nlohmann::json compAny = {
+		{ "type", "composite" },
+		{ "anyOf", { redRec, blueRec } }
+	};
+	auto m2 = engine.context().resolveRecognizer(compAny);
+	assert(m2.has_value());
+	assert(std::abs(m2->center.x - 340) <= 2);
+
+	// not(green) -> FAIL (green is present)
+	const nlohmann::json compNotFail = {
+		{ "type", "composite" },
+		{ "not", greenRec }
+	};
+	assert(!engine.context().resolveRecognizer(compNotFail).has_value());
+
+	// not(red) -> MATCH (red is absent)
+	const nlohmann::json compNotOk = {
+		{ "type", "composite" },
+		{ "not", redRec }
+	};
+	assert(engine.context().resolveRecognizer(compNotOk).has_value());
+
+	std::cout << "[PASS] testCompositeRecognizer\n";
 }
 
 void testTaskEngineVarsBranchAndPluginAction()
@@ -174,6 +429,7 @@ void testTaskEngineVarsBranchAndPluginAction()
 	};
 
 	ase::InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
 	ase::TaskControl::resetStop("test_inst");
 	ase::TaskEngine engine(ctrl, cfg, "test_inst", ocr, &localReg);
 	const bool ok = engine.runTaskJson(workflow);
@@ -188,6 +444,398 @@ void testTaskEngineVarsBranchAndPluginAction()
 	assert(ctrl->clicks[2] == cv::Point(640, 360)); // Direct ratio (0.5, 0.5) on 1280x720
 
 	std::cout << "[PASS] testTaskEngineVarsBranchAndPluginAction\n";
+}
+
+void testKeyPressInputTextLoopOffsetAndStopActions()
+{
+	cv::Mat frame(720, 1280, CV_8UC3, cv::Scalar(25, 25, 25));
+	auto ctrl = std::make_shared<MockController>(frame);
+
+	std::vector<std::string> logs;
+	ase::Logger::setCallback("actions_inst", [&](ase::LogLevel, const std::string& msg) {
+		logs.push_back(msg);
+	});
+
+	const nlohmann::json workflow = {
+		{ "schemaVersion", 2 },
+		{ "name", "ActionsWorkflow" },
+		{ "entry", "step_offset_click" },
+		{ "steps", {
+			{ "step_offset_click", {
+				{ "action", "click" },
+				{ "recognizer", { { "type", "direct" }, { "x", 100 }, { "y", 200 } } },
+				{ "offset", { 30, -20 } },
+				{ "repeat", 2 },
+				{ "repeatIntervalMs", 1 },
+				{ "next", { "step_disabled" } }
+			} },
+			{ "step_disabled", {
+				{ "enabled", false },
+				{ "action", "keyPress" },
+				{ "key", "SHOULD_NOT_RUN" },
+				{ "next", { "step_key" } }
+			} },
+			{ "step_key", {
+				{ "action", "keyPress" },
+				{ "key", "escape" },
+				{ "next", { "step_input" } }
+			} },
+			{ "step_input", {
+				{ "action", "inputText" },
+				{ "text", "hello_ase" },
+				{ "clearFirst", true },
+				{ "next", { "step_loop" } }
+			} },
+			{ "step_loop", {
+				{ "action", "loop" },
+				{ "id", "farm" },
+				{ "count", 3 },
+				{ "body", { "step_loop_body" } },
+				{ "next", { "step_log" } }
+			} },
+			{ "step_loop_body", {
+				{ "action", "keyPress" },
+				{ "key", "space" },
+				{ "next", { "step_loop" } }
+			} },
+			{ "step_log", {
+				{ "action", "log" },
+				{ "params", { { "message", "Loop count=${state._loop_farm}" }, { "level", "info" } } },
+				{ "next", { "step_stop_early" } }
+			} },
+			{ "step_stop_early", {
+				{ "action", "stop" },
+				{ "params", { { "success", true }, { "message", "early_done" } } },
+				{ "next", { "step_unreachable" } }
+			} },
+			{ "step_unreachable", {
+				{ "action", "keyPress" },
+				{ "key", "UNREACHABLE" }
+			} }
+		} }
+	};
+
+	ase::InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	ase::TaskControl::resetStop("actions_inst");
+	ase::TaskEngine engine(ctrl, cfg, "actions_inst");
+	const bool ok = engine.runTaskJson(workflow);
+
+	ase::Logger::clearCallback("actions_inst");
+
+	assert(ok);
+	assert(ctrl->clicks.size() == 2);
+	assert(ctrl->clicks[0] == cv::Point(130, 180)); // (100+30, 200-20)
+	assert(ctrl->clicks[1] == cv::Point(130, 180));
+	// Expected keys: "escape", "ctrl+a", "backspace" (from clearFirst), then 3x "space"
+	assert(ctrl->keysPressed.size() == 6);
+	assert(ctrl->keysPressed[0] == "escape");
+	assert(ctrl->keysPressed[1] == "ctrl+a");
+	assert(ctrl->keysPressed[2] == "backspace");
+	assert(ctrl->keysPressed[3] == "space");
+	assert(ctrl->keysPressed[4] == "space");
+	assert(ctrl->keysPressed[5] == "space");
+	assert(ctrl->textsInput.size() == 1 && ctrl->textsInput[0] == "hello_ase");
+	assert(engine.context().state()["_loop_farm"] == 3);
+
+	bool sawInterpolatedLog = false;
+	for (const auto& l : logs)
+	{
+		if (l.find("Loop count=3") != std::string::npos)
+		{
+			sawInterpolatedLog = true;
+			break;
+		}
+	}
+	assert(sawInterpolatedLog);
+
+	// Also verify stop with success=false terminates immediately with return false
+	const nlohmann::json failStopWorkflow = {
+		{ "schemaVersion", 2 },
+		{ "name", "FailStopWorkflow" },
+		{ "entry", "step_abort" },
+		{ "steps", {
+			{ "step_abort", {
+				{ "action", "stop" },
+				{ "params", { { "success", false }, { "message", "abort_now" } } },
+				{ "onFailure", { "step_never" } }
+			} },
+			{ "step_never", {
+				{ "action", "noop" }
+			} }
+		} }
+	};
+	const bool failOk = engine.runTaskJson(failStopWorkflow);
+	assert(!failOk);
+
+	std::cout << "[PASS] testKeyPressInputTextLoopOffsetAndStopActions\n";
+}
+
+void testWatchdogRecoveryAndEventBus()
+{
+	// Frame 1: red popup covering screen (no green button yet)
+	cv::Mat popupFrame(400, 600, CV_8UC3, cv::Scalar(20, 20, 20));
+	cv::rectangle(popupFrame, cv::Rect(250, 150, 100, 100), cv::Scalar(0, 0, 255), cv::FILLED); // Red popup close btn
+
+	// Frame 2: clean screen with green target button
+	cv::Mat mainFrame(400, 600, CV_8UC3, cv::Scalar(20, 20, 20));
+	cv::rectangle(mainFrame, cv::Rect(50, 50, 100, 100), cv::Scalar(0, 255, 0), cv::FILLED); // Green main btn
+
+	auto ctrl = std::make_shared<MockController>(popupFrame);
+	bool popupDismissed = false;
+	ctrl->onClick = [&](int x, int y) {
+		// Clicking inside the red popup box dismisses it
+		if (x >= 250 && x <= 350 && y >= 150 && y <= 250)
+		{
+			popupDismissed = true;
+			ctrl->frame = mainFrame.clone();
+		}
+	};
+
+	std::vector<ase::StepEvent> events;
+	std::mutex evMutex;
+	ase::EventBus::setCallback("wd_inst", [&](const ase::StepEvent& ev) {
+		std::lock_guard<std::mutex> lk(evMutex);
+		events.push_back(ev);
+	});
+
+	const nlohmann::json workflow = {
+		{ "schemaVersion", 2 },
+		{ "name", "WatchdogWorkflow" },
+		{ "entry", "step_click_green" },
+		{ "watchdogs", {
+			{
+				{ "name", "low_prio_wd" },
+				{ "priority", 1 },
+				{ "recognizer", {
+					{ "type", "color" },
+					{ "lower", { 170, 200, 200 } },
+					{ "upper", { 10, 255, 255 } },
+					{ "minRatio", 0.02 }
+				} },
+				{ "action", "click" },
+				{ "cooldownMs", 100 }
+			},
+			{
+				{ "name", "high_prio_popup_closer" },
+				{ "priority", 10 },
+				{ "recognizer", {
+					{ "type", "color" },
+					{ "lower", { 170, 200, 200 } },
+					{ "upper", { 10, 255, 255 } },
+					{ "minRatio", 0.02 }
+				} },
+				{ "action", "click" },
+				{ "cooldownMs", 100 }
+			}
+		} },
+		{ "steps", {
+			{ "step_click_green", {
+				{ "action", "click" },
+				{ "recognizer", {
+					{ "type", "color" },
+					{ "lower", { 50, 200, 200 } },
+					{ "upper", { 70, 255, 255 } },
+					{ "minRatio", 0.02 }
+				} },
+				{ "next", nlohmann::json::array() }
+			} }
+		} }
+	};
+
+	ase::InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	ase::TaskControl::resetStop("wd_inst");
+	ase::TaskEngine engine(ctrl, cfg, "wd_inst");
+	const bool ok = engine.runTaskJson(workflow);
+
+	ase::EventBus::clearCallback("wd_inst");
+
+	assert(ok);
+	assert(popupDismissed);
+	assert(ctrl->clicks.size() == 2);
+	assert(std::abs(ctrl->clicks[0].x - 300) <= 2 && std::abs(ctrl->clicks[0].y - 200) <= 2); // Popup dismissed
+	assert(std::abs(ctrl->clicks[1].x - 100) <= 2 && std::abs(ctrl->clicks[1].y - 100) <= 2); // Green target clicked
+
+	bool sawTaskStarted = false;
+	bool sawStepStarted = false;
+	bool sawWatchdog = false;
+	bool sawStepMatched = false;
+	bool sawTaskFinished = false;
+	std::string firedWatchdogName;
+	for (const auto& ev : events)
+	{
+		if (ev.type == "task_started") sawTaskStarted = true;
+		if (ev.type == "step_started") sawStepStarted = true;
+		if (ev.type == "watchdog_triggered")
+		{
+			sawWatchdog = true;
+			firedWatchdogName = ev.stepId;
+		}
+		if (ev.type == "step_matched") sawStepMatched = true;
+		if (ev.type == "task_finished") sawTaskFinished = ev.ok;
+	}
+	assert(sawTaskStarted);
+	assert(sawStepStarted);
+	assert(sawWatchdog);
+	assert(firedWatchdogName == "high_prio_popup_closer"); // Higher priority fired first
+	assert(sawStepMatched);
+	assert(sawTaskFinished);
+
+	std::cout << "[PASS] testWatchdogRecoveryAndEventBus\n";
+}
+
+void testPauseResumeAndStopWakeup()
+{
+	ase::TaskControl::resetStop("pause_inst");
+	assert(!ase::TaskControl::isPaused("pause_inst"));
+
+	ase::TaskControl::pause("pause_inst");
+	assert(ase::TaskControl::isPaused("pause_inst"));
+
+	std::atomic<bool> resumedOk{ false };
+	auto t0 = std::chrono::steady_clock::now();
+	std::thread worker([&] {
+		resumedOk.store(ase::TaskControl::waitIfPaused("pause_inst"));
+	});
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	assert(!resumedOk.load());
+	ase::TaskControl::resume("pause_inst");
+	worker.join();
+	auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now() - t0).count();
+	assert(resumedOk.load());
+	assert(elapsed >= 40);
+	assert(!ase::TaskControl::isPaused("pause_inst"));
+
+	// Stopping while paused must wake waitIfPaused immediately and return false
+	ase::TaskControl::pause("pause_inst");
+	std::atomic<bool> waitResult{ true };
+	std::thread stopper([&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(40));
+		ase::TaskControl::requestStop("pause_inst");
+	});
+	auto t1 = std::chrono::steady_clock::now();
+	waitResult.store(ase::TaskControl::waitIfPaused("pause_inst"));
+	stopper.join();
+	auto stopElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now() - t1).count();
+	assert(!waitResult.load());
+	assert(stopElapsed < 1000);
+
+	std::cout << "[PASS] testPauseResumeAndStopWakeup\n";
+}
+
+void testStepApiAndRetriesOnTimeout()
+{
+	cv::Mat frame(400, 600, CV_8UC3, cv::Scalar(20, 20, 20));
+	cv::rectangle(frame, cv::Rect(120, 80, 60, 60), cv::Scalar(0, 255, 0), cv::FILLED);
+
+	auto ctrl = std::make_shared<MockController>(frame);
+	auto ocr = std::make_shared<MockOcrEngine>();
+	ocr->cannedResults.push_back(ase::OcrResult{ "Confirm", 0.94, cv::Rect(200, 150, 80, 30) });
+
+	ase::InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	ase::TaskControl::resetStop("teststep_inst");
+	ase::TaskEngine engine(ctrl, cfg, "teststep_inst", ocr);
+
+	// testStep with $vars resolution on color recognizer
+	const nlohmann::json colorStep = {
+		{ "action", "click" },
+		{ "recognizer", {
+			{ "type", "color" },
+			{ "lower", "$vars.green_lo" },
+			{ "upper", "$vars.green_hi" },
+			{ "minRatio", 0.01 }
+		} }
+	};
+	const nlohmann::json vars = {
+		{ "green_lo", { 50, 200, 200 } },
+		{ "green_hi", { 70, 255, 255 } }
+	};
+
+	const nlohmann::json resColor = engine.testStep(colorStep, vars);
+	assert(resColor["matched"] == true);
+	assert(std::abs(resColor["x"].get<int>() - 150) <= 2);
+	assert(std::abs(resColor["y"].get<int>() - 110) <= 2);
+	assert(resColor["bounds"]["w"].get<int>() >= 58);
+	assert(resColor["score"].get<double>() > 0.01);
+
+	// testStep on OCR recognizer returns OCR detection boxes
+	const nlohmann::json ocrStep = {
+		{ "action", "ocr" },
+		{ "recognizer", {
+			{ "type", "ocr" },
+			{ "text", "Confirm" },
+			{ "minScore", 0.5 }
+		} }
+	};
+	const nlohmann::json resOcr = engine.testStep(ocrStep);
+	assert(resOcr["matched"] == true);
+	assert(resOcr["label"] == "Confirm");
+	assert(resOcr["x"] == 240 && resOcr["y"] == 165);
+	assert(resOcr["ocr"].is_array() && resOcr["ocr"].size() == 1);
+
+	// Test retries + onTimeout + step_failed event + failure diagnostic snapshot
+	const auto tmpArtifacts = std::filesystem::temp_directory_path() / "ase_test_artifacts";
+	std::error_code ec;
+	std::filesystem::remove_all(tmpArtifacts, ec);
+
+	ase::InstanceConfig snapCfg;
+	snapCfg.saveFailureSnapshots = true;
+	snapCfg.artifactsDir = tmpArtifacts.string();
+
+	int failAttempts = 0;
+	bool sawStepFailedEvent = false;
+	ase::EventBus::setCallback("retry_inst", [&](const ase::StepEvent& ev) {
+		if (ev.type == "step_started" && ev.stepId == "step_missing")
+		{
+			++failAttempts;
+		}
+		if (ev.type == "step_failed" && ev.stepId == "step_missing")
+		{
+			sawStepFailedEvent = true;
+		}
+	});
+
+	const nlohmann::json retryWorkflow = {
+		{ "schemaVersion", 2 },
+		{ "name", "RetryTimeoutWorkflow" },
+		{ "entry", "step_missing" },
+		{ "steps", {
+			{ "step_missing", {
+				{ "action", "waitFor" },
+				{ "retries", 2 },
+				{ "recognizer", {
+					{ "type", "color" },
+					{ "lower", { 110, 200, 200 } },
+					{ "upper", { 130, 255, 255 } },
+					{ "minRatio", 0.1 }
+				} },
+				{ "onTimeout", { "step_recover" } }
+			} },
+			{ "step_recover", {
+				{ "action", "setVar" },
+				{ "params", { { "key", "recovered" }, { "value", true } } }
+			} }
+		} }
+	};
+
+	ase::TaskControl::resetStop("retry_inst");
+	ase::TaskEngine retryEngine(ctrl, snapCfg, "retry_inst");
+	const bool retryOk = retryEngine.runTaskJson(retryWorkflow);
+	ase::EventBus::clearCallback("retry_inst");
+
+	assert(retryOk);
+	assert(failAttempts == 3); // 1 initial + 2 retries
+	assert(sawStepFailedEvent);
+	assert(retryEngine.context().state()["recovered"] == true);
+	assert(std::filesystem::exists(tmpArtifacts / "failures" / "0000_step_missing.png"));
+
+	std::filesystem::remove_all(tmpArtifacts, ec);
+	std::cout << "[PASS] testStepApiAndRetriesOnTimeout\n";
 }
 
 void testMultiInstanceIsolationAndInterruptibleSleep()
@@ -207,6 +855,20 @@ void testMultiInstanceIsolationAndInterruptibleSleep()
 	assert(logsB.size() == 1 && logsB[0] == "hello B");
 	ase::Logger::clearCallback("inst_a");
 	ase::Logger::clearCallback("inst_b");
+
+	// EventBus isolation
+	std::vector<std::string> evA;
+	std::vector<std::string> evB;
+	ase::EventBus::setCallback("inst_a", [&](const ase::StepEvent& e) { evA.push_back(e.type); });
+	ase::EventBus::setCallback("inst_b", [&](const ase::StepEvent& e) { evB.push_back(e.type); });
+	ase::StepEvent eA; eA.type = "step_started"; eA.instanceKey = "inst_a";
+	ase::StepEvent eB; eB.type = "step_failed"; eB.instanceKey = "inst_b";
+	ase::EventBus::emit(eA);
+	ase::EventBus::emit(eB);
+	assert(evA.size() == 1 && evA[0] == "step_started");
+	assert(evB.size() == 1 && evB[0] == "step_failed");
+	ase::EventBus::clearCallback("inst_a");
+	ase::EventBus::clearCallback("inst_b");
 
 	// Interruptible sleep wakes immediately on requestStop("inst_a"), while inst_b stays active
 	auto t0 = std::chrono::steady_clock::now();
@@ -253,7 +915,14 @@ void testProjectJsonFilesValid()
 int main()
 {
 	testVisionRoiScalingAndMultiMatch();
+	testAlphaMaskTemplateMatch();
+	testColorHsvAndPixelAndInvertRecognizers();
+	testCompositeRecognizer();
 	testTaskEngineVarsBranchAndPluginAction();
+	testKeyPressInputTextLoopOffsetAndStopActions();
+	testWatchdogRecoveryAndEventBus();
+	testPauseResumeAndStopWakeup();
+	testStepApiAndRetriesOnTimeout();
 	testMultiInstanceIsolationAndInterruptibleSleep();
 	testProjectJsonFilesValid();
 	std::cout << "All AutoScriptEngine tests passed!\n";

@@ -1,11 +1,13 @@
 {
-  "instanceName": "Instance 1",
-  "controlMode": "adb",
+  "instanceName": "实例1",
+  "controlMode": "window",
   "captureBackend": "auto",
-  "windowName": "",
+  "inputMode": "send_message",
+  "windowName": "AutoScriptEngine (Linux)",
   "targetWindowName": "",
   "adbPath": "adb",
   "deviceSerial": "",
+  "adbPersistentShell": true,
   "device": null,
   "ocr": {
     "host": "127.0.0.1",
@@ -17,7 +19,19 @@
   "baseWidth": 1280,
   "captureFps": 30,
   "debugSaveScreenshots": false,
+  "saveFailureSnapshots": true,
+  "humanizeInput": true,
   "artifactsDir": "artifacts",
   "taskFile": "start.json",
-  "runTaskName": ""
+  "runTaskName": "",
+  "playlist": [],
+  "playlistRepeat": 1,
+  "schedule": {
+    "enabled": false,
+    "mode": "daily",
+    "dailyTime": "08:00",
+    "intervalMinutes": 60,
+    "usePlaylist": true
+  },
+  "$schema": "../schemas/config.schema.json"
 }

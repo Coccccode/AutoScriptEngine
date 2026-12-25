@@ -1,4 +1,5 @@
 {
+  "$schema": "../schemas/task.schema.json",
   "schemaVersion": 2,
   "name": "Start",
   "description": "启动流程：打开应用、跳过启动遮罩并点击进入游戏。",

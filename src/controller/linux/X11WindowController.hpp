@@ -34,6 +34,8 @@ public:
 	void longClick(int x, int y, int durationMs = 1000) override;
 	void swipe(int x1, int y1, int x2, int y2, int durationMs = 300) override;
 	void drag(int x1, int y1, int x2, int y2, int durationMs = 500) override;
+	void keyPress(const std::string& key) override;
+	void inputText(const std::string& text) override;
 	cv::Size screenSize() override;
 
 	static std::vector<WindowInfo> listWindows();

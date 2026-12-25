@@ -13,6 +13,13 @@ public:
 	static void resetStop(const std::string& instanceKey = "default");
 	static bool shouldStop(const std::string& instanceKey = "default");
 
+	static void pause(const std::string& instanceKey = "default");
+	static void resume(const std::string& instanceKey = "default");
+	static bool isPaused(const std::string& instanceKey = "default");
+
+	// Blocks while paused; returns false immediately if stop is requested, true once resumed.
+	static bool waitIfPaused(const std::string& instanceKey = "default");
+
 	// Sleeps up to durationMs, returning false immediately if stop is requested.
 	static bool sleepInterruptible(const std::string& instanceKey, int durationMs);
 };

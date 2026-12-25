@@ -1,4 +1,5 @@
 {
+  "$schema": "../schemas/task.schema.json",
   "schemaVersion": 2,
   "name": "JieJieKa",
   "description": "结界卡流程（依赖 plugins/jiejieka 插件）：进入阴阳寮，扫描本区与跨区结界卡，择优进入结界。",
@@ -7,8 +8,41 @@
     "timeoutMs": 10000,
     "intervalMs": 500,
     "ocrConfig": "config_chinese.txt",
-    "baseWidth": 1280
+    "baseWidth": 1280,
+    "watchdogIntervalSteps": 2
   },
+  "watchdogs": [
+    {
+      "name": "reconnect_popup",
+      "description": "检测到断线重连弹窗时自动点击重连/确认",
+      "priority": 100,
+      "enabled": true,
+      "recognizer": {
+        "type": "ocr",
+        "text": "重新连接",
+        "minScore": 0.6,
+        "roi": { "x": 0.25, "y": 0.30, "w": 0.50, "h": 0.45 }
+      },
+      "action": "click",
+      "afterDelayMs": 2000,
+      "cooldownMs": 5000
+    },
+    {
+      "name": "reject_invite",
+      "description": "自动拒绝意外弹出的组队/悬赏邀请",
+      "priority": 50,
+      "enabled": true,
+      "recognizer": {
+        "type": "ocr",
+        "text": "拒绝",
+        "minScore": 0.6,
+        "roi": { "x": 0.0, "y": 0.15, "w": 0.35, "h": 0.50 }
+      },
+      "action": "click",
+      "afterDelayMs": 600,
+      "cooldownMs": 3000
+    }
+  ],
   "vars": {
     "tab_local_roi": { "x": 0.17, "y": 0.13, "w": 0.10, "h": 0.10 },
     "tab_cross_roi": { "x": 0.26, "y": 0.13, "w": 0.10, "h": 0.10 },

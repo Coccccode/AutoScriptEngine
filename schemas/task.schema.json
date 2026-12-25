@@ -1,0 +1,755 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/AutoScriptEngine/schemas/task.schema.json",
+  "title": "AutoScriptEngine Task Workflow v2",
+  "description": "Declarative state-machine workflow definition for AutoScriptEngine v2 (schemaVersion 2).",
+  "type": "object",
+  "required": ["schemaVersion", "entry", "steps"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional path or URI to this JSON Schema for editor IntelliSense and validation."
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "const": 2,
+      "description": "Workflow schema version. Must be 2."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable name of the workflow."
+    },
+    "description": {
+      "type": "string",
+      "description": "Summary of what this workflow accomplishes."
+    },
+    "entry": {
+      "$ref": "#/definitions/stepRefList",
+      "description": "Initial step ID (or prioritized list of candidate entry step IDs) in `steps`."
+    },
+    "maxIterations": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 5000,
+      "description": "Safety upper bound on total state-machine iterations before aborting."
+    },
+    "defaults": {
+      "type": "object",
+      "description": "Default runtime parameters inherited by steps unless overridden.",
+      "properties": {
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 10000,
+          "description": "Default recognizer wait timeout in milliseconds."
+        },
+        "intervalMs": {
+          "type": "integer",
+          "minimum": 10,
+          "default": 500,
+          "description": "Default polling interval between recognition attempts in milliseconds."
+        },
+        "ocrConfig": {
+          "type": "string",
+          "default": "config_chinese.txt",
+          "description": "Default PaddleOCR configuration file name."
+        },
+        "baseWidth": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1280,
+          "description": "Reference capture width for automatic template scaling (0 disables scaling)."
+        },
+        "watchdogIntervalSteps": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Evaluate enabled global watchdogs every N executed steps."
+        }
+      },
+      "additionalProperties": true
+    },
+    "vars": {
+      "type": "object",
+      "description": "Reusable named values (ROIs, scroll configs, candidate lists, recognizers, constants) referenced via \"$vars.<key>\".",
+      "additionalProperties": true
+    },
+    "watchdogs": {
+      "type": "array",
+      "description": "Global popup/exception interceptors evaluated periodically during task execution (higher priority first).",
+      "items": {
+        "$ref": "#/definitions/watchdog"
+      }
+    },
+    "steps": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Map of unique step IDs to step definitions.",
+      "additionalProperties": {
+        "$ref": "#/definitions/step"
+      }
+    }
+  },
+  "definitions": {
+    "varRef": {
+      "type": "string",
+      "pattern": "^\\$vars\\.[a-zA-Z0-9_.-]+$",
+      "description": "Reference to a key defined in the top-level `vars` object."
+    },
+    "stepRefList": {
+      "description": "Single step ID or ordered list of candidate step IDs (empty array terminates the workflow).",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "actionName": {
+      "description": "Built-in action name or namespaced plugin action (`namespace.action_name`).",
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "noop",
+            "click",
+            "doubleClick",
+            "longClick",
+            "waitFor",
+            "waitVanish",
+            "swipe",
+            "drag",
+            "ocr",
+            "callTask",
+            "setVar",
+            "branch",
+            "keyPress",
+            "inputText",
+            "loop",
+            "screenshot",
+            "log",
+            "stop"
+          ]
+        },
+        {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_]+\\.[a-zA-Z0-9_.-]+$",
+          "description": "Custom namespaced plugin action, e.g. `jiejieka.collect_cards`."
+        }
+      ]
+    },
+    "roiObject": {
+      "type": "object",
+      "description": "Region of interest using normalized ratios [0.0..1.0] or pixel coordinates.",
+      "required": ["x", "y", "w", "h"],
+      "properties": {
+        "x": { "type": "number", "minimum": 0, "description": "Left coordinate (0..1 normalized or pixels)." },
+        "y": { "type": "number", "minimum": 0, "description": "Top coordinate (0..1 normalized or pixels)." },
+        "w": { "type": "number", "exclusiveMinimum": 0, "description": "Width (0..1 normalized or pixels)." },
+        "h": { "type": "number", "exclusiveMinimum": 0, "description": "Height (0..1 normalized or pixels)." }
+      },
+      "additionalProperties": false
+    },
+    "roiOrVar": {
+      "description": "ROI object `{x, y, w, h}`, 4-number array `[x, y, w, h]`, or `$vars.*` reference.",
+      "oneOf": [
+        { "$ref": "#/definitions/varRef" },
+        { "$ref": "#/definitions/roiObject" },
+        {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": { "type": "number", "minimum": 0 }
+        }
+      ]
+    },
+    "matchMethod": {
+      "description": "OpenCV template matching method name or integer enum (0..5).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "sqdiff",
+            "sqdiff_normed",
+            "ccorr",
+            "ccorr_normed",
+            "ccoeff",
+            "ccoeff_normed"
+          ]
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5
+        }
+      ]
+    },
+    "offsetPair": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "number" },
+      "description": "Coordinate offset `[dx, dy]` in pixels applied to the recognized target point."
+    },
+    "rgbTriplet": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 255
+      },
+      "description": "RGB color triplet `[R, G, B]` with channel values 0..255."
+    },
+    "colorTriplet": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 255
+      },
+      "description": "3-channel color bound `[c1, c2, c3]` (e.g. HSV or BGR/RGB)."
+    },
+    "pixelPoint": {
+      "type": "object",
+      "description": "Single pixel sample point to check against an expected RGB color.",
+      "required": ["x", "y", "rgb"],
+      "properties": {
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "description": "X coordinate (0..1 normalized or pixels)."
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Y coordinate (0..1 normalized or pixels)."
+        },
+        "rgb": {
+          "$ref": "#/definitions/rgbTriplet"
+        },
+        "tolerance": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "default": 15,
+          "description": "Maximum allowed per-channel absolute difference."
+        }
+      },
+      "additionalProperties": false
+    },
+    "templateCandidate": {
+      "type": "object",
+      "required": ["template"],
+      "properties": {
+        "name": { "type": "string", "description": "Optional label returned on match." },
+        "template": { "type": "string", "minLength": 1, "description": "Path to template PNG image." },
+        "threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+        "method": { "$ref": "#/definitions/matchMethod" },
+        "useMask": { "type": "boolean", "description": "Use PNG alpha channel as a matching mask." },
+        "grayscale": { "type": "boolean", "description": "Convert frame and template to grayscale before matching." },
+        "baseWidth": { "type": "integer", "minimum": 0 },
+        "minDistance": { "type": "integer", "minimum": 1 },
+        "roi": { "$ref": "#/definitions/roiOrVar" }
+      },
+      "additionalProperties": true
+    },
+    "recognizer": {
+      "type": "object",
+      "description": "Target recognizer specification (template, multi_template, ocr, direct, color, pixel, composite, or custom plugin recognizer).",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "description": "Built-in recognizer type or custom plugin recognizer name.",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "template",
+                "multi_template",
+                "ocr",
+                "direct",
+                "color",
+                "pixel",
+                "composite"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_]+\\.[a-zA-Z0-9_.-]+$",
+              "description": "Custom namespaced plugin recognizer."
+            }
+          ]
+        },
+        "invert": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, succeeds if and only if the underlying recognizer does NOT match."
+        },
+        "roi": {
+          "$ref": "#/definitions/roiOrVar"
+        },
+        "template": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to template PNG image (for `template` recognizer)."
+        },
+        "threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.89,
+          "description": "Match confidence threshold (for `template` / `multi_template`)."
+        },
+        "method": {
+          "$ref": "#/definitions/matchMethod"
+        },
+        "useMask": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use alpha channel of template PNG as a matching mask."
+        },
+        "grayscale": {
+          "type": "boolean",
+          "default": false,
+          "description": "Perform template matching in grayscale."
+        },
+        "baseWidth": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Reference width for template scaling (overrides `defaults.baseWidth`)."
+        },
+        "templates": {
+          "description": "List of template paths or template candidate objects (for `multi_template`), or `$vars.*` reference.",
+          "oneOf": [
+            { "$ref": "#/definitions/varRef" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "oneOf": [
+                  { "type": "string", "minLength": 1 },
+                  { "$ref": "#/definitions/templateCandidate" }
+                ]
+              }
+            }
+          ]
+        },
+        "candidates": {
+          "description": "Alias for `templates` in `multi_template` recognizers.",
+          "oneOf": [
+            { "$ref": "#/definitions/varRef" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "oneOf": [
+                  { "type": "string", "minLength": 1 },
+                  { "$ref": "#/definitions/templateCandidate" }
+                ]
+              }
+            }
+          ]
+        },
+        "text": {
+          "type": "string",
+          "description": "Target substring or regular expression to match (for `ocr` recognizer)."
+        },
+        "target": {
+          "type": "string",
+          "description": "Legacy alias for `text` in `ocr` recognizer."
+        },
+        "minScore": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5,
+          "description": "Minimum OCR confidence score."
+        },
+        "regex": {
+          "type": "boolean",
+          "default": false,
+          "description": "Treat `text` as an ECMAScript regular expression."
+        },
+        "ocrConfig": {
+          "type": "string",
+          "description": "OCR engine configuration override for this recognizer."
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Target X coordinate (0..1 normalized or pixels, for `direct` recognizer)."
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Target Y coordinate (0..1 normalized or pixels, for `direct` recognizer)."
+        },
+        "box": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": { "type": "number", "minimum": 0 },
+          "description": "Target rectangle `[x1, y1, x2, y2]` in normalized ratios or pixels (for `direct` recognizer)."
+        },
+        "random": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pick a random point inside `box` (true) or the box center (false)."
+        },
+        "lower": {
+          "$ref": "#/definitions/colorTriplet",
+          "description": "Lower color threshold (for `color` recognizer)."
+        },
+        "upper": {
+          "$ref": "#/definitions/colorTriplet",
+          "description": "Upper color threshold (for `color` recognizer)."
+        },
+        "colorSpace": {
+          "type": "string",
+          "enum": ["hsv", "bgr", "rgb"],
+          "default": "hsv",
+          "description": "Color space for `lower`/`upper` bounds in `color` recognizer."
+        },
+        "minRatio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.05,
+          "description": "Minimum fraction of ROI pixels matching the color range."
+        },
+        "maxRatio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Optional maximum fraction of ROI pixels matching the color range."
+        },
+        "points": {
+          "description": "List of pixel sample checks (for `pixel` recognizer) or `$vars.*` reference.",
+          "oneOf": [
+            { "$ref": "#/definitions/varRef" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/definitions/pixelPoint" }
+            }
+          ]
+        },
+        "matchAll": {
+          "type": "boolean",
+          "default": true,
+          "description": "For `pixel` recognizer: require all points to match when true."
+        },
+        "minMatches": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "For `pixel` recognizer: minimum number of points that must match (used when `matchAll` is false)."
+        },
+        "tolerance": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "Default per-channel RGB tolerance for `pixel` recognizer points."
+        },
+        "allOf": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/recognizerOrVar" },
+          "description": "For `composite` recognizer: all child recognizers must match."
+        },
+        "anyOf": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/recognizerOrVar" },
+          "description": "For `composite` recognizer: at least one child recognizer must match."
+        },
+        "not": {
+          "$ref": "#/definitions/recognizerOrVar",
+          "description": "For `composite` recognizer: child recognizer must NOT match."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "template" } } },
+          "then": { "required": ["template"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "multi_template" } } },
+          "then": {
+            "anyOf": [
+              { "required": ["templates"] },
+              { "required": ["candidates"] }
+            ]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "direct" } } },
+          "then": {
+            "anyOf": [
+              { "required": ["x", "y"] },
+              { "required": ["box"] }
+            ]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "color" } } },
+          "then": { "required": ["lower", "upper"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "pixel" } } },
+          "then": { "required": ["points"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "composite" } } },
+          "then": {
+            "anyOf": [
+              { "required": ["allOf"] },
+              { "required": ["anyOf"] },
+              { "required": ["not"] }
+            ]
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "recognizerOrVar": {
+      "description": "Recognizer object or `$vars.*` reference to a reusable recognizer.",
+      "oneOf": [
+        { "$ref": "#/definitions/varRef" },
+        { "$ref": "#/definitions/recognizer" }
+      ]
+    },
+    "watchdog": {
+      "type": "object",
+      "description": "Global popup/exception interceptor checked periodically across steps.",
+      "required": ["recognizer"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identifier/label logged when this watchdog triggers."
+        },
+        "description": {
+          "type": "string",
+          "description": "Human-readable explanation of the popup or exception this watchdog handles."
+        },
+        "recognizer": {
+          "$ref": "#/definitions/recognizerOrVar"
+        },
+        "action": {
+          "$ref": "#/definitions/actionName",
+          "default": "click",
+          "description": "Action to execute when the watchdog recognizer matches (default: `click`)."
+        },
+        "params": {
+          "type": "object",
+          "description": "Optional action-specific parameters."
+        },
+        "offset": {
+          "$ref": "#/definitions/offsetPair"
+        },
+        "beforeDelayMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Delay in milliseconds before executing the watchdog action."
+        },
+        "afterDelayMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 500,
+          "description": "Delay in milliseconds after executing the watchdog action."
+        },
+        "cooldownMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 3000,
+          "description": "Minimum time in milliseconds before this watchdog may trigger again."
+        },
+        "priority": {
+          "type": "integer",
+          "default": 0,
+          "description": "Evaluation priority; higher values are checked first."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether this watchdog is active."
+        },
+        "next": {
+          "$ref": "#/definitions/stepRefList",
+          "description": "Optional step ID(s) to redirect execution to after triggering."
+        }
+      },
+      "additionalProperties": true
+    },
+    "step": {
+      "type": "object",
+      "description": "Single state-machine step inside `steps`.",
+      "properties": {
+        "description": {
+          "type": "string",
+          "description": "Human-readable log description of this step."
+        },
+        "action": {
+          "$ref": "#/definitions/actionName",
+          "default": "noop",
+          "description": "Action executed by this step."
+        },
+        "recognizer": {
+          "$ref": "#/definitions/recognizerOrVar"
+        },
+        "params": {
+          "description": "Action-specific parameters object or `$vars.*` reference.",
+          "oneOf": [
+            { "$ref": "#/definitions/varRef" },
+            { "type": "object", "additionalProperties": true }
+          ]
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Maximum time in milliseconds to wait for recognizer match."
+        },
+        "intervalMs": {
+          "type": "integer",
+          "minimum": 10,
+          "description": "Polling interval in milliseconds between recognition attempts."
+        },
+        "beforeDelayMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Delay in milliseconds after target recognition and before performing the action."
+        },
+        "afterDelayMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Delay in milliseconds after the action finishes."
+        },
+        "delayMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Wait duration in milliseconds for `noop` steps."
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Hold or swipe duration in milliseconds (`longClick`, `swipe`, `drag`)."
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Number of retry attempts before following `onFailure` / `onTimeout`."
+        },
+        "offset": {
+          "$ref": "#/definitions/offsetPair"
+        },
+        "repeat": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Number of times to repeat this step action."
+        },
+        "repeatIntervalMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Delay in milliseconds between consecutive repeats when `repeat > 1`."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "If false, skips executing this step and advances immediately to `next`."
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "description": "Optional labels for filtering, grouping, or UI inspection."
+        },
+        "click": {
+          "type": "boolean",
+          "default": false,
+          "description": "For `ocr` action: click the matched text bounding box center."
+        },
+        "saveAs": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Context state key used to store recognized text, match result, or screenshot path."
+        },
+        "var": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Context state variable name evaluated by `branch` or `loop`."
+        },
+        "equals": {
+          "description": "Expected value compared against `var` in `branch` steps."
+        },
+        "body": {
+          "$ref": "#/definitions/stepRefList",
+          "description": "Sub-step ID(s) executed inside each iteration of a `loop` step."
+        },
+        "onTrue": {
+          "$ref": "#/definitions/stepRefList",
+          "description": "Next step ID(s) when a `branch` condition evaluates to true."
+        },
+        "onFalse": {
+          "$ref": "#/definitions/stepRefList",
+          "description": "Next step ID(s) when a `branch` condition evaluates to false."
+        },
+        "next": {
+          "$ref": "#/definitions/stepRefList",
+          "description": "Next candidate step ID(s) upon success. Use `[]` to finish the workflow."
+        },
+        "onFailure": {
+          "$ref": "#/definitions/stepRefList",
+          "description": "Fallback step ID(s) when this step fails."
+        },
+        "onTimeout": {
+          "$ref": "#/definitions/stepRefList",
+          "description": "Fallback step ID(s) specifically when recognition times out."
+        },
+        "nextOnHighestPriority": {
+          "$ref": "#/definitions/stepRefList",
+          "description": "Optional jump target when a priority-scanning plugin action (e.g. `jiejieka.collect_cards`) finds the highest-priority candidate."
+        },
+        "message": {
+          "type": "string",
+          "description": "Log message text for `log` action."
+        },
+        "level": {
+          "type": "string",
+          "enum": ["debug", "info", "warn", "error"],
+          "default": "info",
+          "description": "Log severity level for `log` action."
+        },
+        "path": {
+          "type": "string",
+          "description": "Output file path or prefix for `screenshot` action."
+        },
+        "key": {
+          "type": "string",
+          "description": "Key name for `keyPress` action or variable key for `setVar`."
+        },
+        "text": {
+          "type": "string",
+          "description": "Text string to type for `inputText` action."
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}
