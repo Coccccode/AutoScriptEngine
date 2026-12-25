@@ -51,7 +51,7 @@ AutoScriptEngine/
 sudo apt update
 sudo apt install -y build-essential cmake libopencv-dev libx11-dev libxtst-dev adb
 # 可选：如需编译 Python 扩展模块和启动 PySide6 UI
-sudo apt install -y python3-dev python3-pip
+sudo apt install -y python3-dev python3-pip libxcb-cursor0
 python3 -m pip install -r requirements.txt
 ```
 

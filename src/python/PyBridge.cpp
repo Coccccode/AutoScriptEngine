@@ -193,10 +193,10 @@ py::bytes matToPngBytes(const cv::Mat& image)
 
 // ---------- Python-facing ExecutionContext proxy for plugins ----------
 
-class PyContext
+class PyExecutionContext
 {
 public:
-	explicit PyContext(ase::ExecutionContext* ctx)
+	explicit PyExecutionContext(ase::ExecutionContext* ctx)
 		: m_ctx(ctx)
 	{
 	}
@@ -411,7 +411,7 @@ void registerPythonAction(const std::string& name, py::function fn)
 	auto sharedFn = std::make_shared<py::function>(std::move(fn));
 	ase::ActionRegistry::global().registerAction(name, [sharedFn](ase::ExecutionContext& ctx, const nlohmann::json& step) {
 		py::gil_scoped_acquire gil;
-		PyContext pyCtx(&ctx);
+		PyExecutionContext pyCtx(&ctx);
 		py::object pyStep = jsonToPy(step);
 		py::object ret = (*sharedFn)(&pyCtx, pyStep);
 
@@ -458,7 +458,7 @@ void registerPythonRecognizer(const std::string& name, py::function fn)
 		[sharedFn](ase::ExecutionContext& ctx, const nlohmann::json& spec, const cv::Mat& /*frame*/)
 			-> std::optional<ase::MatchResult> {
 			py::gil_scoped_acquire gil;
-			PyContext pyCtx(&ctx);
+			PyExecutionContext pyCtx(&ctx);
 			py::object ret = (*sharedFn)(&pyCtx, jsonToPy(spec));
 			if (ret.is_none() || !py::isinstance<py::dict>(ret))
 			{
@@ -657,36 +657,36 @@ PYBIND11_MODULE(autoscript_engine, m)
 {
 	m.doc() = "Cross-platform (Windows + Ubuntu) C++17 automation engine bindings";
 
-	py::class_<PyContext>(m, "ExecutionContext")
-		.def("screen_size", &PyContext::screenSize)
-		.def("click", &PyContext::click, py::arg("x"), py::arg("y"))
-		.def("double_click", &PyContext::doubleClick, py::arg("x"), py::arg("y"))
-		.def("long_click", &PyContext::longClick, py::arg("x"), py::arg("y"), py::arg("duration_ms") = 1000)
-		.def("swipe", &PyContext::swipe, py::arg("x1"), py::arg("y1"), py::arg("x2"), py::arg("y2"), py::arg("duration_ms") = 300)
-		.def("drag", &PyContext::drag, py::arg("x1"), py::arg("y1"), py::arg("x2"), py::arg("y2"), py::arg("duration_ms") = 500)
-		.def("match_template", &PyContext::matchTemplate,
+	py::class_<PyExecutionContext>(m, "ExecutionContext")
+		.def("screen_size", &PyExecutionContext::screenSize)
+		.def("click", &PyExecutionContext::click, py::arg("x"), py::arg("y"))
+		.def("double_click", &PyExecutionContext::doubleClick, py::arg("x"), py::arg("y"))
+		.def("long_click", &PyExecutionContext::longClick, py::arg("x"), py::arg("y"), py::arg("duration_ms") = 1000)
+		.def("swipe", &PyExecutionContext::swipe, py::arg("x1"), py::arg("y1"), py::arg("x2"), py::arg("y2"), py::arg("duration_ms") = 300)
+		.def("drag", &PyExecutionContext::drag, py::arg("x1"), py::arg("y1"), py::arg("x2"), py::arg("y2"), py::arg("duration_ms") = 500)
+		.def("match_template", &PyExecutionContext::matchTemplate,
 			py::arg("template_path"),
 			py::arg("threshold") = 0.89,
 			py::arg("method") = py::none(),
 			py::arg("roi") = py::none(),
 			py::arg("base_width") = -1)
-		.def("match_template_multi", &PyContext::matchTemplateMulti,
+		.def("match_template_multi", &PyExecutionContext::matchTemplateMulti,
 			py::arg("template_path"),
 			py::arg("threshold") = 0.89,
 			py::arg("method") = py::none(),
 			py::arg("min_distance") = 24,
 			py::arg("roi") = py::none(),
 			py::arg("base_width") = -1)
-		.def("ocr", &PyContext::ocr, py::arg("roi") = py::none(), py::arg("ocr_config") = "")
-		.def("wait_resolve_recognizer", &PyContext::waitResolveRecognizer,
+		.def("ocr", &PyExecutionContext::ocr, py::arg("roi") = py::none(), py::arg("ocr_config") = "")
+		.def("wait_resolve_recognizer", &PyExecutionContext::waitResolveRecognizer,
 			py::arg("recognizer"), py::arg("timeout_ms") = 5000, py::arg("interval_ms") = 500)
-		.def("snapshot_frame", &PyContext::snapshotFrame, py::arg("slot") = "default")
-		.def("diff_from_snapshot", &PyContext::diffFromSnapshot, py::arg("slot") = "default")
-		.def("get_state", &PyContext::getState, py::arg("key"), py::arg("default") = py::none())
-		.def("set_state", &PyContext::setState, py::arg("key"), py::arg("value"))
-		.def("should_stop", &PyContext::shouldStop)
-		.def("sleep_ms", &PyContext::sleepMs, py::arg("duration_ms"))
-		.def("log", &PyContext::log, py::arg("message"), py::arg("level") = "info");
+		.def("snapshot_frame", &PyExecutionContext::snapshotFrame, py::arg("slot") = "default")
+		.def("diff_from_snapshot", &PyExecutionContext::diffFromSnapshot, py::arg("slot") = "default")
+		.def("get_state", &PyExecutionContext::getState, py::arg("key"), py::arg("default") = py::none())
+		.def("set_state", &PyExecutionContext::setState, py::arg("key"), py::arg("value"))
+		.def("should_stop", &PyExecutionContext::shouldStop)
+		.def("sleep_ms", &PyExecutionContext::sleepMs, py::arg("duration_ms"))
+		.def("log", &PyExecutionContext::log, py::arg("message"), py::arg("level") = "info");
 
 	m.def("register_action", &registerPythonAction, py::arg("name"), py::arg("handler"));
 	m.def("register_recognizer", &registerPythonRecognizer, py::arg("name"), py::arg("handler"));
