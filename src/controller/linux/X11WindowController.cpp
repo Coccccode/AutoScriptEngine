@@ -3,6 +3,7 @@
 #include "X11WindowController.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -14,6 +15,10 @@
 #include <X11/extensions/XTest.h>
 #include <X11/keysym.h>
 
+#ifdef ASE_HAS_XCOMPOSITE
+#include <X11/extensions/Xcomposite.h>
+#endif
+
 #include "ase/Logger.hpp"
 #include "ase/Random.hpp"
 
@@ -22,6 +27,32 @@ namespace ase
 
 namespace
 {
+std::atomic<bool> g_x11ErrorOccurred{ false };
+
+int silentX11ErrorHandler(Display*, XErrorEvent*)
+{
+	g_x11ErrorOccurred.store(true);
+	return 0;
+}
+
+class X11ErrorGuard
+{
+public:
+	X11ErrorGuard()
+	{
+		g_x11ErrorOccurred.store(false);
+		m_prev = XSetErrorHandler(silentX11ErrorHandler);
+	}
+	~X11ErrorGuard()
+	{
+		XSetErrorHandler(m_prev);
+	}
+	bool hadError() const { return g_x11ErrorOccurred.load(); }
+
+private:
+	XErrorHandler m_prev = nullptr;
+};
+
 std::string getWindowTitle(Display* dpy, Window win)
 {
 	Atom netWmName = XInternAtom(dpy, "_NET_WM_NAME", False);
@@ -83,7 +114,6 @@ std::vector<Window> queryClientWindows(Display* dpy)
 		return result;
 	}
 
-	// Fallback: walk direct children of root window
 	Window rootRet = 0;
 	Window parentRet = 0;
 	Window* children = nullptr;
@@ -189,6 +219,7 @@ X11WindowController::~X11WindowController()
 bool X11WindowController::resolveWindowLocked()
 {
 	if (!m_display) return false;
+	m_compositeRedirected = false;
 
 	if (m_config.windowHandle != 0)
 	{
@@ -222,8 +253,11 @@ bool X11WindowController::isConnected() const
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	if (!m_display || m_window == 0) return false;
+	X11ErrorGuard guard;
 	XWindowAttributes attrs{};
-	return XGetWindowAttributes(m_display, m_window, &attrs) != 0 && attrs.map_state == IsViewable;
+	const Status ok = XGetWindowAttributes(m_display, m_window, &attrs);
+	XSync(m_display, False);
+	return !guard.hadError() && ok != 0 && attrs.map_state == IsViewable;
 }
 
 bool X11WindowController::clientToRootLocked(int x, int y, int& rootX, int& rootY) const
@@ -233,41 +267,170 @@ bool X11WindowController::clientToRootLocked(int x, int y, int& rootX, int& root
 	return XTranslateCoordinates(m_display, m_window, DefaultRootWindow(m_display), x, y, &rootX, &rootY, &child) != 0;
 }
 
+bool X11WindowController::useBackgroundSendEventLocked() const
+{
+	if (!m_display || m_window == 0 || m_window == DefaultRootWindow(m_display))
+	{
+		return false;
+	}
+	const std::string mode = toLowerTrim(m_config.inputMode);
+	// send_input / xtest => hardware foreground cursor input;
+	// send_message / post_message / xsend_event => background XSendEvent without moving real cursor.
+	return mode != "send_input" && mode != "xtest";
+}
+
+void X11WindowController::sendButtonEventLocked(int x, int y, int rx, int ry, bool press) const
+{
+	XEvent ev{};
+	ev.xbutton.type = press ? ButtonPress : ButtonRelease;
+	ev.xbutton.display = m_display;
+	ev.xbutton.window = m_window;
+	ev.xbutton.root = DefaultRootWindow(m_display);
+	ev.xbutton.subwindow = None;
+	ev.xbutton.time = CurrentTime;
+	ev.xbutton.x = x;
+	ev.xbutton.y = y;
+	ev.xbutton.x_root = rx;
+	ev.xbutton.y_root = ry;
+	ev.xbutton.state = press ? 0 : Button1Mask;
+	ev.xbutton.button = Button1;
+	ev.xbutton.same_screen = True;
+
+	const long mask = press ? ButtonPressMask : ButtonReleaseMask;
+	XSendEvent(m_display, m_window, True, mask, &ev);
+	XFlush(m_display);
+}
+
+void X11WindowController::sendMotionEventLocked(int x, int y, int rx, int ry, unsigned int stateMask) const
+{
+	XEvent ev{};
+	ev.xmotion.type = MotionNotify;
+	ev.xmotion.display = m_display;
+	ev.xmotion.window = m_window;
+	ev.xmotion.root = DefaultRootWindow(m_display);
+	ev.xmotion.subwindow = None;
+	ev.xmotion.time = CurrentTime;
+	ev.xmotion.x = x;
+	ev.xmotion.y = y;
+	ev.xmotion.x_root = rx;
+	ev.xmotion.y_root = ry;
+	ev.xmotion.state = stateMask;
+	ev.xmotion.is_hint = NotifyNormal;
+	ev.xmotion.same_screen = True;
+
+	XSendEvent(m_display, m_window, True, PointerMotionMask | Button1MotionMask, &ev);
+	XFlush(m_display);
+}
+
+void X11WindowController::sendKeyEventLocked(unsigned int keycode, unsigned int stateMask, bool press) const
+{
+	XEvent ev{};
+	ev.xkey.type = press ? KeyPress : KeyRelease;
+	ev.xkey.display = m_display;
+	ev.xkey.window = m_window;
+	ev.xkey.root = DefaultRootWindow(m_display);
+	ev.xkey.subwindow = None;
+	ev.xkey.time = CurrentTime;
+	ev.xkey.x = 1;
+	ev.xkey.y = 1;
+	ev.xkey.x_root = 1;
+	ev.xkey.y_root = 1;
+	ev.xkey.state = stateMask;
+	ev.xkey.keycode = keycode;
+	ev.xkey.same_screen = True;
+
+	const long mask = press ? KeyPressMask : KeyReleaseMask;
+	XSendEvent(m_display, m_window, True, mask, &ev);
+	XFlush(m_display);
+}
+
 cv::Mat X11WindowController::captureScreen()
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	if (!m_display) return {};
 	if (m_window == 0 && !resolveWindowLocked()) return {};
 
+	X11ErrorGuard guard;
 	XWindowAttributes attrs{};
 	if (!XGetWindowAttributes(m_display, m_window, &attrs) || attrs.width <= 0 || attrs.height <= 0)
 	{
 		return {};
 	}
 
-	XImage* img = XGetImage(
-		m_display,
-		m_window,
-		0,
-		0,
-		static_cast<unsigned int>(attrs.width),
-		static_cast<unsigned int>(attrs.height),
-		AllPlanes,
-		ZPixmap);
+	XImage* img = nullptr;
+
+#ifdef ASE_HAS_XCOMPOSITE
+	// Prefer XComposite offscreen pixmap so covered/occluded windows still capture cleanly in background!
+	if (m_window != DefaultRootWindow(m_display))
+	{
+		int evBase = 0, errBase = 0;
+		if (XCompositeQueryExtension(m_display, &evBase, &errBase))
+		{
+			if (!m_compositeRedirected)
+			{
+				XCompositeRedirectWindow(m_display, m_window, CompositeRedirectAutomatic);
+				m_compositeRedirected = true;
+			}
+			Pixmap pixmap = XCompositeNameWindowPixmap(m_display, m_window);
+			XSync(m_display, False);
+			if (!guard.hadError() && pixmap != None)
+			{
+				Window rootRet = 0;
+				int px = 0, py = 0;
+				unsigned int pw = 0, ph = 0, border = 0, depth = 0;
+				if (XGetGeometry(m_display, pixmap, &rootRet, &px, &py, &pw, &ph, &border, &depth) &&
+					pw > 0 && ph > 0)
+				{
+					img = XGetImage(m_display, pixmap, 0, 0, pw, ph, AllPlanes, ZPixmap);
+					XSync(m_display, False);
+					if (guard.hadError() && img)
+					{
+						XDestroyImage(img);
+						img = nullptr;
+					}
+				}
+				XFreePixmap(m_display, pixmap);
+			}
+		}
+	}
+#endif
+
+	if (!img)
+	{
+		g_x11ErrorOccurred.store(false);
+		img = XGetImage(
+			m_display,
+			m_window,
+			0,
+			0,
+			static_cast<unsigned int>(attrs.width),
+			static_cast<unsigned int>(attrs.height),
+			AllPlanes,
+			ZPixmap);
+		XSync(m_display, False);
+		if (guard.hadError() && img)
+		{
+			XDestroyImage(img);
+			img = nullptr;
+		}
+	}
+
 	if (!img)
 	{
 		return {};
 	}
 
-	cv::Mat bgr(attrs.height, attrs.width, CV_8UC3);
+	const int w = img->width;
+	const int h = img->height;
+	cv::Mat bgr(h, w, CV_8UC3);
 	const int bpp = img->bits_per_pixel;
 	if (bpp == 32)
 	{
-		for (int y = 0; y < attrs.height; ++y)
+		for (int y = 0; y < h; ++y)
 		{
 			const unsigned char* src = reinterpret_cast<const unsigned char*>(img->data) + y * img->bytes_per_line;
 			unsigned char* dst = bgr.ptr<unsigned char>(y);
-			for (int x = 0; x < attrs.width; ++x)
+			for (int x = 0; x < w; ++x)
 			{
 				dst[x * 3 + 0] = src[x * 4 + 0]; // B
 				dst[x * 3 + 1] = src[x * 4 + 1]; // G
@@ -277,10 +440,10 @@ cv::Mat X11WindowController::captureScreen()
 	}
 	else
 	{
-		for (int y = 0; y < attrs.height; ++y)
+		for (int y = 0; y < h; ++y)
 		{
 			unsigned char* dst = bgr.ptr<unsigned char>(y);
-			for (int x = 0; x < attrs.width; ++x)
+			for (int x = 0; x < w; ++x)
 			{
 				unsigned long px = XGetPixel(img, x, y);
 				dst[x * 3 + 0] = static_cast<unsigned char>(px & img->blue_mask);
@@ -296,22 +459,39 @@ cv::Mat X11WindowController::captureScreen()
 
 void X11WindowController::click(int x, int y)
 {
+	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
+	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 	int rx = 0, ry = 0;
+	bool bgMode = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
-		const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 		if (!clientToRootLocked(cx, cy, rx, ry)) return;
-		XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime);
-		XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
-		XFlush(m_display);
+		bgMode = useBackgroundSendEventLocked();
+		if (bgMode)
+		{
+			sendMotionEventLocked(cx, cy, rx, ry, 0);
+			sendButtonEventLocked(cx, cy, rx, ry, true);
+		}
+		else
+		{
+			XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime);
+			XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
+			XFlush(m_display);
+		}
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(30, 80) : 30));
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
-		XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
-		XFlush(m_display);
+		if (bgMode)
+		{
+			sendButtonEventLocked(cx, cy, rx, ry, false);
+		}
+		else
+		{
+			XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
+			XFlush(m_display);
+		}
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
 }
@@ -325,23 +505,40 @@ void X11WindowController::doubleClick(int x, int y)
 
 void X11WindowController::longClick(int x, int y, int durationMs)
 {
-	int rx = 0, ry = 0;
+	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
+	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 	const int dur = std::max(100, durationMs + (m_config.humanizeInput ? Random::rangeInt(-80, 80) : 0));
+	int rx = 0, ry = 0;
+	bool bgMode = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
-		const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 		if (!clientToRootLocked(cx, cy, rx, ry)) return;
-		XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime);
-		XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
-		XFlush(m_display);
+		bgMode = useBackgroundSendEventLocked();
+		if (bgMode)
+		{
+			sendMotionEventLocked(cx, cy, rx, ry, 0);
+			sendButtonEventLocked(cx, cy, rx, ry, true);
+		}
+		else
+		{
+			XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime);
+			XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
+			XFlush(m_display);
+		}
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(dur));
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
-		XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
-		XFlush(m_display);
+		if (bgMode)
+		{
+			sendButtonEventLocked(cx, cy, rx, ry, false);
+		}
+		else
+		{
+			XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
+			XFlush(m_display);
+		}
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
 }
@@ -349,55 +546,84 @@ void X11WindowController::longClick(int x, int y, int durationMs)
 void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 {
 	int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
+	bool bgMode = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!clientToRootLocked(x1, y1, rx1, ry1) || !clientToRootLocked(x2, y2, rx2, ry2))
 		{
 			return;
 		}
+		bgMode = useBackgroundSendEventLocked();
 	}
 
 	constexpr int steps = 24;
 	const int stepDelay = std::max(8, durationMs / steps);
-	std::vector<cv::Point> path;
+	const int offX = rx1 - x1;
+	const int offY = ry1 - y1;
+	std::vector<cv::Point> clientPath;
 	if (m_config.humanizeInput)
 	{
-		path = Random::humanizedSwipePath(rx1, ry1, rx2, ry2, steps);
+		clientPath = Random::humanizedSwipePath(x1, y1, x2, y2, steps);
 	}
 	else
 	{
-		path.reserve(static_cast<std::size_t>(steps + 1));
+		clientPath.reserve(static_cast<std::size_t>(steps + 1));
 		for (int i = 0; i <= steps; ++i)
 		{
 			const double t = static_cast<double>(i) / static_cast<double>(steps);
-			path.emplace_back(
-				static_cast<int>(rx1 + (rx2 - rx1) * t),
-				static_cast<int>(ry1 + (ry2 - ry1) * t));
+			clientPath.emplace_back(
+				static_cast<int>(x1 + (x2 - x1) * t),
+				static_cast<int>(y1 + (y2 - y1) * t));
 		}
 	}
 
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
-		XTestFakeMotionEvent(m_display, -1, path.front().x, path.front().y, CurrentTime);
-		XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
-		XFlush(m_display);
+		const auto& p0 = clientPath.front();
+		if (bgMode)
+		{
+			sendMotionEventLocked(p0.x, p0.y, p0.x + offX, p0.y + offY, 0);
+			sendButtonEventLocked(p0.x, p0.y, p0.x + offX, p0.y + offY, true);
+		}
+		else
+		{
+			XTestFakeMotionEvent(m_display, -1, p0.x + offX, p0.y + offY, CurrentTime);
+			XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
+			XFlush(m_display);
+		}
 	}
 
-	for (std::size_t i = 1; i < path.size(); ++i)
+	for (std::size_t i = 1; i < clientPath.size(); ++i)
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
-		XTestFakeMotionEvent(m_display, -1, path[i].x, path[i].y, CurrentTime);
-		XFlush(m_display);
+		const auto& pt = clientPath[i];
+		if (bgMode)
+		{
+			sendMotionEventLocked(pt.x, pt.y, pt.x + offX, pt.y + offY, Button1Mask);
+		}
+		else
+		{
+			XTestFakeMotionEvent(m_display, -1, pt.x + offX, pt.y + offY, CurrentTime);
+			XFlush(m_display);
+		}
 	}
 
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
-		XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
-		XFlush(m_display);
+		const auto& pend = clientPath.back();
+		if (bgMode)
+		{
+			sendButtonEventLocked(pend.x, pend.y, pend.x + offX, pend.y + offY, false);
+		}
+		else
+		{
+			XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
+			XFlush(m_display);
+		}
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
 }
@@ -420,6 +646,7 @@ void X11WindowController::keyPress(const std::string& key)
 	}
 
 	KeyCode kc = 0;
+	bool bgMode = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
@@ -429,8 +656,16 @@ void X11WindowController::keyPress(const std::string& key)
 			Logger::warn("x11", "No X11 keycode mapped for key: '" + key + "'");
 			return;
 		}
-		XTestFakeKeyEvent(m_display, kc, True, CurrentTime);
-		XFlush(m_display);
+		bgMode = useBackgroundSendEventLocked();
+		if (bgMode)
+		{
+			sendKeyEventLocked(kc, 0, true);
+		}
+		else
+		{
+			XTestFakeKeyEvent(m_display, kc, True, CurrentTime);
+			XFlush(m_display);
+		}
 	}
 
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(25, 65) : 20));
@@ -438,8 +673,15 @@ void X11WindowController::keyPress(const std::string& key)
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
-		XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
-		XFlush(m_display);
+		if (bgMode)
+		{
+			sendKeyEventLocked(kc, 0, false);
+		}
+		else
+		{
+			XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
+			XFlush(m_display);
+		}
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(30, 90) : 30));
 }
@@ -449,10 +691,12 @@ void X11WindowController::inputText(const std::string& text)
 	if (text.empty()) return;
 
 	KeyCode shiftKc = 0;
+	bool bgMode = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) return;
 		shiftKc = XKeysymToKeycode(m_display, XK_Shift_L);
+		bgMode = useBackgroundSendEventLocked();
 	}
 
 	for (char c : text)
@@ -485,17 +729,26 @@ void X11WindowController::inputText(const std::string& text)
 			const KeyCode kc = XKeysymToKeycode(m_display, sym);
 			if (kc == 0) continue;
 
-			if (needShift && shiftKc != 0)
+			if (bgMode)
 			{
-				XTestFakeKeyEvent(m_display, shiftKc, True, CurrentTime);
+				const unsigned int mask = needShift ? ShiftMask : 0;
+				sendKeyEventLocked(kc, mask, true);
+				sendKeyEventLocked(kc, mask, false);
 			}
-			XTestFakeKeyEvent(m_display, kc, True, CurrentTime);
-			XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
-			if (needShift && shiftKc != 0)
+			else
 			{
-				XTestFakeKeyEvent(m_display, shiftKc, False, CurrentTime);
+				if (needShift && shiftKc != 0)
+				{
+					XTestFakeKeyEvent(m_display, shiftKc, True, CurrentTime);
+				}
+				XTestFakeKeyEvent(m_display, kc, True, CurrentTime);
+				XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
+				if (needShift && shiftKc != 0)
+				{
+					XTestFakeKeyEvent(m_display, shiftKc, False, CurrentTime);
+				}
+				XFlush(m_display);
 			}
-			XFlush(m_display);
 		}
 
 		std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(12, 35) : 8));
@@ -507,8 +760,9 @@ cv::Size X11WindowController::screenSize()
 	std::lock_guard<std::mutex> lock(m_mutex);
 	if (!m_display) return { 0, 0 };
 	if (m_window == 0 && !resolveWindowLocked()) return { 0, 0 };
+	X11ErrorGuard guard;
 	XWindowAttributes attrs{};
-	if (XGetWindowAttributes(m_display, m_window, &attrs) && attrs.width > 0 && attrs.height > 0)
+	if (XGetWindowAttributes(m_display, m_window, &attrs) && !guard.hadError() && attrs.width > 0 && attrs.height > 0)
 	{
 		return { attrs.width, attrs.height };
 	}
@@ -521,6 +775,7 @@ std::vector<WindowInfo> X11WindowController::listWindows()
 	Display* dpy = XOpenDisplay(nullptr);
 	if (!dpy) return rows;
 
+	X11ErrorGuard guard;
 	for (Window w : queryClientWindows(dpy))
 	{
 		XWindowAttributes attrs{};

@@ -69,6 +69,10 @@ class SettingsDialog(QDialog):
             input_modes.append(cur_input)
         self.input_mode.addItems(input_modes)
         self.input_mode.setCurrentText(cur_input or "send_message")
+        self.input_mode.setToolTip(
+            "send_message / post_message: 后台消息模式（Win=Send/PostMessage, Ubuntu X11=XSendEvent，不动真实鼠标）\n"
+            "send_input: 前台硬件模式（Win=SendInput, Ubuntu X11=XTest，兼容拒绝后台消息的程序）"
+        )
 
         self.window_name = QLineEdit(str(cfg.get("windowName", "")))
         self.target_window_name = QLineEdit(str(cfg.get("targetWindowName", "")))
@@ -78,7 +82,7 @@ class SettingsDialog(QDialog):
         self.adb_persistent_shell.setChecked(bool(cfg.get("adbPersistentShell", True)))
 
         dev_form.addRow("采集/控制后端", self.capture_backend)
-        dev_form.addRow("窗口输入模式 (Win)", self.input_mode)
+        dev_form.addRow("窗口输入模式", self.input_mode)
         dev_form.addRow("窗口标题", self.window_name)
         dev_form.addRow("子窗口类名 (Win)", self.target_window_name)
         dev_form.addRow("ADB 路径", self.adb_path)

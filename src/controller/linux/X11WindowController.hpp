@@ -43,11 +43,16 @@ public:
 private:
 	bool resolveWindowLocked();
 	bool clientToRootLocked(int x, int y, int& rootX, int& rootY) const;
+	bool useBackgroundSendEventLocked() const;
+	void sendButtonEventLocked(int x, int y, int rx, int ry, bool press) const;
+	void sendMotionEventLocked(int x, int y, int rx, int ry, unsigned int stateMask) const;
+	void sendKeyEventLocked(unsigned int keycode, unsigned int stateMask, bool press) const;
 
 	InstanceConfig m_config;
 	mutable std::mutex m_mutex;
 	Display* m_display = nullptr;
 	Window m_window = 0;
+	bool m_compositeRedirected = false;
 };
 
 } // namespace ase
