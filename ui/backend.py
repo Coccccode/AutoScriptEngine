@@ -380,11 +380,12 @@ class TaskBridge:
                 "请先使用 CMake 编译项目（需安装 Python 开发头文件与 pybind11）。"
             )
 
+        entry_str = entry if isinstance(entry, str) else ""
         self._running = True
         self._paused = False
         self._worker = threading.Thread(
             target=self._run,
-            args=(str(task_file), str(self.config_path), entry),
+            args=(str(task_file), str(self.config_path), entry_str),
             daemon=True,
         )
         self._worker.start()

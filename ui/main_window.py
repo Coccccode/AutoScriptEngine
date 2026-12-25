@@ -356,7 +356,7 @@ class MainWindow(QMainWindow):
         self.start_btn = QPushButton("启动")
         set_button_style(self.start_btn, "primary")
         self.start_btn.setMinimumWidth(78)
-        self.start_btn.clicked.connect(self._start_task)
+        self.start_btn.clicked.connect(lambda _checked=False: self._start_task())
 
         self.pause_btn = QPushButton("暂停")
         set_button_style(self.pause_btn, "warning")
@@ -1373,12 +1373,13 @@ class MainWindow(QMainWindow):
     # Task execution, pause/resume, run-from-step, test-step, playlist, schedule
     # =========================================================================
 
-    def _start_task(self, entry: str = "") -> None:
+    def _start_task(self, entry: str | bool = "") -> None:
         item = self._active()
         if not item.task_file:
             QMessageBox.warning(self, "未选择任务", "请先选择一个任务 JSON 文件。")
             return
-        self._launch_single_task(item, item.task_file, entry=entry)
+        entry_str = entry if isinstance(entry, str) else ""
+        self._launch_single_task(item, item.task_file, entry=entry_str)
 
     def _launch_single_task(self, item: InstanceState, task_file: str, entry: str = "") -> None:
         item.save_config()
