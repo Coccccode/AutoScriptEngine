@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -182,14 +183,10 @@ class MainWindow(QMainWindow):
 
         # Auto-discover ALL existing configs/config.json and configs/config_instance_*.json
         discovered = InstanceState.discover_all()
-        self.instance_tabs.blockSignals(True)
         for name, cfg_path in discovered:
             state = self._create_instance(name, cfg_path)
-            self.instance_tabs.addTab(state.name)
             self.schedule_manager.set_schedule(state.name, state.schedule)
         self.active_instance_name = discovered[0][0]
-        self.instance_tabs.setCurrentIndex(0)
-        self.instance_tabs.blockSignals(False)
         self._rebuild_pill_bar()
 
         self.runtime_timer = QTimer(self)
@@ -214,143 +211,151 @@ class MainWindow(QMainWindow):
     # UI construction
     # =========================================================================
 
+    def _make_card(self) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+        return card, lay
+
+    def _make_section_label(self, text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setObjectName("sectionTitle")
+        return lbl
+
     def _build_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(12, 10, 12, 10)
-        root.setSpacing(8)
+        shell = QHBoxLayout(central)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
 
-        # ---- Top bar ----
-        header = QHBoxLayout()
-        header.setSpacing(8)
+        # =====================================================================
+        # Left macOS Sidebar
+        # =====================================================================
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(226)
+        sb = QVBoxLayout(sidebar)
+        sb.setContentsMargins(12, 14, 12, 12)
+        sb.setSpacing(6)
 
-        title = QLabel("AutoScriptEngine")
-        title.setObjectName("appTitle")
-        header.addWidget(title)
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(8)
+        brand_col = QVBoxLayout()
+        brand_col.setSpacing(1)
+        brand_title = QLabel("AutoScriptEngine")
+        brand_title.setObjectName("brandTitle")
+        brand_sub = QLabel(f"v2 · {platform.system()}")
+        brand_sub.setObjectName("brandSub")
+        brand_col.addWidget(brand_title)
+        brand_col.addWidget(brand_sub)
+        brand_row.addLayout(brand_col)
+        brand_row.addStretch(1)
+        sb.addLayout(brand_row)
+        sb.addSpacing(10)
 
-        # Multi-instance summary pill bar
-        self.pill_scroll = QScrollArea()
-        self.pill_scroll.setWidgetResizable(True)
-        self.pill_scroll.setFrameShape(QScrollArea.NoFrame)
-        self.pill_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.pill_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.pill_scroll.setFixedHeight(34)
-        self.pill_container = QWidget()
-        self.pill_layout = QHBoxLayout(self.pill_container)
-        self.pill_layout.setContentsMargins(4, 2, 4, 2)
-        self.pill_layout.setSpacing(6)
-        self.pill_layout.addStretch(1)
-        self.pill_scroll.setWidget(self.pill_container)
-        header.addWidget(self.pill_scroll, 1)
-
-        self.theme_btn = QPushButton("亮色主题")
-        self.theme_btn.clicked.connect(self._toggle_theme)
-        header.addWidget(self.theme_btn)
-
-        self.plugins_btn = QPushButton("插件管理")
-        self.plugins_btn.clicked.connect(self._open_plugins)
-        header.addWidget(self.plugins_btn)
-
-        self.editor_btn = QPushButton("流程编辑器")
-        set_button_style(self.editor_btn, "success")
-        self.editor_btn.clicked.connect(self._open_workflow_editor)
-        header.addWidget(self.editor_btn)
-
-        self.playlist_btn = QPushButton("队列 / 定时")
-        self.playlist_btn.clicked.connect(self._open_playlist)
-        header.addWidget(self.playlist_btn)
-
-        self.settings_btn = QPushButton("实例设置")
-        self.settings_btn.clicked.connect(self._open_settings)
-        header.addWidget(self.settings_btn)
-
-        self.add_instance_btn = QPushButton("+ 新增实例")
-        set_button_style(self.add_instance_btn, "primary")
+        # Instances header + add button
+        inst_hdr = QHBoxLayout()
+        inst_lbl = QLabel("实例列表")
+        inst_lbl.setObjectName("sidebarSection")
+        self.add_instance_btn = QPushButton("+ 新增")
+        set_button_style(self.add_instance_btn, "subtle")
+        self.add_instance_btn.setFixedHeight(24)
         self.add_instance_btn.clicked.connect(self._add_instance)
-        header.addWidget(self.add_instance_btn)
-        root.addLayout(header)
+        inst_hdr.addWidget(inst_lbl)
+        inst_hdr.addStretch(1)
+        inst_hdr.addWidget(self.add_instance_btn)
+        sb.addLayout(inst_hdr)
 
-        # ---- Instance tab bar (closable + right-click context menu) ----
-        self.instance_tabs = QTabBar()
-        self.instance_tabs.setExpanding(False)
-        self.instance_tabs.setTabsClosable(True)
-        self.instance_tabs.setMovable(False)
-        self.instance_tabs.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.instance_tabs.currentChanged.connect(self._on_instance_tab_changed)
-        self.instance_tabs.tabCloseRequested.connect(self._on_tab_close_requested)
-        self.instance_tabs.customContextMenuRequested.connect(self._on_tab_context_menu)
-        root.addWidget(self.instance_tabs)
+        self.sidebar_instances = QListWidget()
+        self.sidebar_instances.setObjectName("sidebarInstances")
+        self.sidebar_instances.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.sidebar_instances.currentRowChanged.connect(self._on_instance_tab_changed)
+        self.sidebar_instances.customContextMenuRequested.connect(self._on_tab_context_menu)
+        sb.addWidget(self.sidebar_instances, 1)
 
-        # ---- Main body splitter ----
-        body = QSplitter(Qt.Horizontal)
-        body.setChildrenCollapsible(False)
-        root.addWidget(body, 1)
+        # Workspace navigation section
+        tools_lbl = QLabel("工具与配置")
+        tools_lbl.setObjectName("sidebarSection")
+        sb.addWidget(tools_lbl)
 
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(10)
-        body.addWidget(left)
+        self.editor_btn = QPushButton("  可视化流程编辑器")
+        set_button_style(self.editor_btn, "sidebarNav")
+        self.editor_btn.clicked.connect(self._open_workflow_editor)
+        sb.addWidget(self.editor_btn)
 
-        right = QSplitter(Qt.Vertical)
-        right.setChildrenCollapsible(False)
-        body.addWidget(right)
-        body.setStretchFactor(0, 0)
-        body.setStretchFactor(1, 1)
-        body.setSizes([450, 1020])
+        self.playlist_btn = QPushButton("  任务队列与定时")
+        set_button_style(self.playlist_btn, "sidebarNav")
+        self.playlist_btn.clicked.connect(self._open_playlist)
+        sb.addWidget(self.playlist_btn)
 
-        # ---- Left: Device panel ----
-        self.device_group = QGroupBox("设备控制 (窗口 / ADB)")
-        dg = QGridLayout(self.device_group)
-        dg.setSpacing(8)
+        self.plugins_btn = QPushButton("  插件管理与热重载")
+        set_button_style(self.plugins_btn, "sidebarNav")
+        self.plugins_btn.clicked.connect(self._open_plugins)
+        sb.addWidget(self.plugins_btn)
+
+        self.settings_btn = QPushButton("  实例设置")
+        set_button_style(self.settings_btn, "sidebarNav")
+        self.settings_btn.clicked.connect(self._open_settings)
+        sb.addWidget(self.settings_btn)
+
+        self.theme_btn = QPushButton("  切换亮色外观")
+        set_button_style(self.theme_btn, "sidebarNav")
+        self.theme_btn.clicked.connect(self._toggle_theme)
+        sb.addWidget(self.theme_btn)
+
+        shell.addWidget(sidebar)
+
+        # =====================================================================
+        # Right Main Content Area (Top Header Bar + 2-Column Card Grid)
+        # =====================================================================
+        main_pane = QWidget()
+        main_layout = QVBoxLayout(main_pane)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+        shell.addWidget(main_pane, 1)
+
+        # ---- Unified macOS Top Header Bar ----
+        top_bar = QFrame()
+        top_bar.setObjectName("topBar")
+        top_bar.setFixedHeight(58)
+        tb = QHBoxLayout(top_bar)
+        tb.setContentsMargins(18, 8, 18, 8)
+        tb.setSpacing(10)
+
+        self.instance_title = QLabel("实例1")
+        self.instance_title.setObjectName("instanceTitle")
+        tb.addWidget(self.instance_title)
+
         self.device_status = QLabel("离线")
         set_badge_style(self.device_status, "muted")
-        self.device_name = QLabel("未选择设备")
-        self.device_name.setWordWrap(True)
-        self.device_candidate = QComboBox()
-        self.device_candidate.currentTextChanged.connect(self._remember_candidate)
-        self.refresh_devices_btn = QPushButton("刷新设备")
-        self.refresh_devices_btn.clicked.connect(self._refresh_devices_async)
-        self.toggle_device_btn = QPushButton("连接设备")
-        set_button_style(self.toggle_device_btn, "primary")
-        self.toggle_device_btn.clicked.connect(self._toggle_device)
-        dg.addWidget(self.device_status, 0, 0, Qt.AlignLeft)
-        dg.addWidget(self.device_name, 1, 0, 1, 2)
-        dg.addWidget(self.device_candidate, 2, 0, 1, 2)
-        dg.addWidget(self.refresh_devices_btn, 3, 0)
-        dg.addWidget(self.toggle_device_btn, 3, 1)
-        left_layout.addWidget(self.device_group)
+        tb.addWidget(self.device_status)
 
-        # ---- Left: Task & execution panel ----
-        self.task_group = QGroupBox("任务与运行")
-        tg = QVBoxLayout(self.task_group)
-        tg.setSpacing(8)
-
-        task_pick_row = QHBoxLayout()
-        self.task_combo = QComboBox()
-        self.task_combo.currentTextChanged.connect(self._on_task_selected)
-        self.refresh_tasks_btn = QPushButton("刷新")
-        self.refresh_tasks_btn.setFixedWidth(58)
-        self.refresh_tasks_btn.clicked.connect(self._refresh_tasks)
-        task_pick_row.addWidget(QLabel("任务:"))
-        task_pick_row.addWidget(self.task_combo, 1)
-        task_pick_row.addWidget(self.refresh_tasks_btn)
-        tg.addLayout(task_pick_row)
-
-        val_row = QHBoxLayout()
-        self.validation_badge = QLabel("未校验")
+        self.validation_badge = QPushButton("未校验")
+        self.validation_badge.setCursor(Qt.PointingHandCursor)
         set_badge_style(self.validation_badge, "muted")
-        self.schedule_badge = QLabel("未启用定时")
-        set_badge_style(self.schedule_badge, "muted")
-        val_row.addWidget(self.validation_badge)
-        val_row.addWidget(self.schedule_badge)
-        val_row.addStretch(1)
-        tg.addLayout(val_row)
+        self.validation_badge.clicked.connect(self._show_validation_details)
+        tb.addWidget(self.validation_badge)
 
-        run_bar = QHBoxLayout()
-        self.start_btn = QPushButton("启动执行")
+        self.schedule_badge = QLabel("未定时")
+        set_badge_style(self.schedule_badge, "muted")
+        tb.addWidget(self.schedule_badge)
+
+        tb.addStretch(1)
+
+        self.playlist_status_label = QLabel("")
+        self.playlist_status_label.setObjectName("mutedLabel")
+        tb.addWidget(self.playlist_status_label)
+
+        self.runtime_label = QLabel("00:00:00")
+        self.runtime_label.setObjectName("runtimeClock")
+        tb.addWidget(self.runtime_label)
+
+        self.start_btn = QPushButton("启动")
         set_button_style(self.start_btn, "primary")
+        self.start_btn.setMinimumWidth(78)
         self.start_btn.clicked.connect(self._start_task)
 
         self.pause_btn = QPushButton("暂停")
@@ -363,37 +368,114 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop_task)
 
-        run_bar.addWidget(self.start_btn)
-        run_bar.addWidget(self.pause_btn)
-        run_bar.addWidget(self.stop_btn)
-        tg.addLayout(run_bar)
+        tb.addWidget(self.start_btn)
+        tb.addWidget(self.pause_btn)
+        tb.addWidget(self.stop_btn)
+        main_layout.addWidget(top_bar)
+
+        # ---- Main Canvas Container ----
+        content_wrap = QWidget()
+        cw = QVBoxLayout(content_wrap)
+        cw.setContentsMargins(14, 14, 14, 12)
+        cw.setSpacing(12)
+        main_layout.addWidget(content_wrap, 1)
+
+        body = QSplitter(Qt.Horizontal)
+        body.setChildrenCollapsible(False)
+        cw.addWidget(body, 1)
+
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(12)
+        body.addWidget(left)
+
+        right = QSplitter(Qt.Vertical)
+        right.setChildrenCollapsible(False)
+        body.addWidget(right)
+        body.setStretchFactor(0, 0)
+        body.setStretchFactor(1, 1)
+        body.setSizes([380, 920])
+
+        # ---- Left Card 1: Device + Task Selector ----
+        dev_task_card, dtl = self._make_card()
+
+        dev_hdr = QHBoxLayout()
+        dev_hdr.addWidget(self._make_section_label("设备连接"))
+        dev_hdr.addStretch(1)
+        self.refresh_devices_btn = QPushButton("刷新")
+        set_button_style(self.refresh_devices_btn, "subtle")
+        self.refresh_devices_btn.clicked.connect(self._refresh_devices_async)
+        dev_hdr.addWidget(self.refresh_devices_btn)
+        dtl.addLayout(dev_hdr)
+
+        self.device_name = QLabel("未选择设备")
+        self.device_name.setObjectName("mutedLabel")
+        self.device_name.setWordWrap(True)
+        dtl.addWidget(self.device_name)
+
+        dev_row = QHBoxLayout()
+        dev_row.setSpacing(8)
+        self.device_candidate = QComboBox()
+        self.device_candidate.currentTextChanged.connect(self._remember_candidate)
+        self.toggle_device_btn = QPushButton("连接")
+        set_button_style(self.toggle_device_btn, "primary")
+        self.toggle_device_btn.setFixedWidth(74)
+        self.toggle_device_btn.clicked.connect(self._toggle_device)
+        dev_row.addWidget(self.device_candidate, 1)
+        dev_row.addWidget(self.toggle_device_btn)
+        dtl.addLayout(dev_row)
+
+        dtl.addSpacing(4)
+        task_hdr = QHBoxLayout()
+        task_hdr.addWidget(self._make_section_label("任务流程"))
+        task_hdr.addStretch(1)
+        self.refresh_tasks_btn = QPushButton("刷新")
+        set_button_style(self.refresh_tasks_btn, "subtle")
+        self.refresh_tasks_btn.clicked.connect(self._refresh_tasks)
+        quick_edit_btn = QPushButton("编辑流程图")
+        set_button_style(quick_edit_btn, "subtle")
+        quick_edit_btn.clicked.connect(self._open_workflow_editor)
+        task_hdr.addWidget(self.refresh_tasks_btn)
+        task_hdr.addWidget(quick_edit_btn)
+        dtl.addLayout(task_hdr)
+
+        self.task_combo = QComboBox()
+        self.task_combo.currentTextChanged.connect(self._on_task_selected)
+        dtl.addWidget(self.task_combo)
 
         step_bar = QHBoxLayout()
+        step_bar.setSpacing(8)
         self.run_from_step_btn = QPushButton("从选中步骤运行")
         self.run_from_step_btn.clicked.connect(self._run_from_selected_step)
         self.test_step_btn = QPushButton("测试选中步骤")
         self.test_step_btn.clicked.connect(self._test_selected_step)
         step_bar.addWidget(self.run_from_step_btn)
         step_bar.addWidget(self.test_step_btn)
-        tg.addLayout(step_bar)
+        dtl.addLayout(step_bar)
 
-        left_layout.addWidget(self.task_group)
+        left_layout.addWidget(dev_task_card)
 
-        # ---- Left: Steps list ----
-        self.task_steps_group = QGroupBox("任务步骤（实时状态）")
-        steps_layout = QVBoxLayout(self.task_steps_group)
-        steps_layout.setSpacing(6)
+        # ---- Left Card 2: Steps list ----
+        steps_card, steps_layout = self._make_card()
+        steps_layout.addWidget(self._make_section_label("执行步骤 · 实时高亮"))
         self.task_meta_label = QLabel("")
+        self.task_meta_label.setObjectName("mutedLabel")
         self.task_meta_label.setWordWrap(True)
         steps_layout.addWidget(self.task_meta_label)
         self.task_steps = QListWidget()
         steps_layout.addWidget(self.task_steps, 1)
-        left_layout.addWidget(self.task_steps_group, 1)
+        left_layout.addWidget(steps_card, 1)
 
-        # ---- Right top: Interactive PreviewCanvas + toolbar ----
-        self.preview_group = QGroupBox("实时预览与可视化工具")
-        pg = QVBoxLayout(self.preview_group)
-        pg.setSpacing(8)
+        # ---- Right Card 1: Interactive PreviewCanvas ----
+        preview_card, pg = self._make_card()
+        p_hdr = QHBoxLayout()
+        p_hdr.addWidget(self._make_section_label("实时画面预览"))
+        p_hdr.addStretch(1)
+        self.coord_hud = QLabel("x=---, y=---  (0.000, 0.000)")
+        self.coord_hud.setObjectName("coordHud")
+        p_hdr.addWidget(self.coord_hud)
+        pg.addLayout(p_hdr)
 
         self.preview_canvas = PreviewCanvas(self)
         self.preview_canvas.cursor_moved.connect(self._on_canvas_cursor_moved)
@@ -413,13 +495,14 @@ class MainWindow(QMainWindow):
         self.roi_mode_btn.setCheckable(True)
         self.roi_mode_btn.toggled.connect(self._on_roi_mode_toggled)
 
-        self.copy_roi_btn = QPushButton("复制 ROI JSON")
+        self.copy_roi_btn = QPushButton("复制 ROI")
         self.copy_roi_btn.clicked.connect(self._copy_roi_json)
 
-        self.save_tpl_btn = QPushButton("截取保存模板")
+        self.save_tpl_btn = QPushButton("保存模板")
         self.save_tpl_btn.clicked.connect(self._save_roi_template)
 
         self.clear_overlay_btn = QPushButton("清除标注")
+        set_button_style(self.clear_overlay_btn, "subtle")
         self.clear_overlay_btn.clicked.connect(self._clear_canvas_annotations)
 
         preview_bar.addWidget(self.preview_once_btn)
@@ -427,22 +510,18 @@ class MainWindow(QMainWindow):
         preview_bar.addWidget(self.roi_mode_btn)
         preview_bar.addWidget(self.copy_roi_btn)
         preview_bar.addWidget(self.save_tpl_btn)
-        preview_bar.addWidget(self.clear_overlay_btn)
         preview_bar.addStretch(1)
+        preview_bar.addWidget(self.clear_overlay_btn)
         pg.addLayout(preview_bar)
+        right.addWidget(preview_card)
 
-        self.coord_hud = QLabel("坐标: x=---, y=--- (0.000, 0.000)")
-        self.coord_hud.setObjectName("coordHud")
-        pg.addWidget(self.coord_hud)
-        right.addWidget(self.preview_group)
-
-        # ---- Right bottom: Upgraded log panel ----
-        self.log_group = QGroupBox("运行日志")
-        lg = QVBoxLayout(self.log_group)
-        lg.setSpacing(6)
-
+        # ---- Right Card 2: Console Log ----
+        log_card, lg = self._make_card()
         log_filter_bar = QHBoxLayout()
         log_filter_bar.setSpacing(6)
+        log_filter_bar.addWidget(self._make_section_label("控制台日志"))
+        log_filter_bar.addSpacing(8)
+
         self.log_scope_combo = QComboBox()
         self.log_scope_combo.addItem("全部实例", "all")
         self.log_scope_combo.addItem("当前实例", "current")
@@ -453,14 +532,17 @@ class MainWindow(QMainWindow):
         self.log_level_combo.currentTextChanged.connect(self._rebuild_log_view)
 
         self.log_search = QLineEdit()
-        self.log_search.setPlaceholderText("搜索日志关键字...")
+        self.log_search.setObjectName("searchField")
+        self.log_search.setPlaceholderText("搜索日志...")
         self.log_search.setClearButtonEnabled(True)
         self.log_search.textChanged.connect(self._rebuild_log_view)
 
         self.log_clear_btn = QPushButton("清空")
+        set_button_style(self.log_clear_btn, "subtle")
         self.log_clear_btn.clicked.connect(self._clear_logs)
 
         self.log_export_btn = QPushButton("导出")
+        set_button_style(self.log_export_btn, "subtle")
         self.log_export_btn.clicked.connect(self._export_logs)
 
         log_filter_bar.addWidget(self.log_scope_combo)
@@ -475,25 +557,24 @@ class MainWindow(QMainWindow):
         self.log_text.setReadOnly(True)
         self.log_text.setMaximumBlockCount(MAX_LOG_ENTRIES)
         lg.addWidget(self.log_text, 1)
-        right.addWidget(self.log_group)
+        right.addWidget(log_card)
 
         right.setStretchFactor(0, 3)
         right.setStretchFactor(1, 2)
-        right.setSizes([540, 320])
+        right.setSizes([540, 290])
 
-        # ---- Status bar ----
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self.playlist_status_label = QLabel("")
-        self.runtime_label = QLabel("00:00:00")
-        self.status_bar.addPermanentWidget(self.playlist_status_label)
-        self.status_bar.addPermanentWidget(self.runtime_label)
 
-        # ---- Menu bar ----
+        # ---- Menu bar (kept clean and native) ----
         file_menu = self.menuBar().addMenu("文件")
         save_action = QAction("保存当前实例配置", self)
         save_action.triggered.connect(self._save_active_config)
         file_menu.addAction(save_action)
+
+        editor_action = QAction("打开可视化流程编辑器...", self)
+        editor_action.triggered.connect(self._open_workflow_editor)
+        file_menu.addAction(editor_action)
 
         settings_action = QAction("实例设置...", self)
         settings_action.triggered.connect(self._open_settings)
@@ -523,7 +604,7 @@ class MainWindow(QMainWindow):
         hide_now_action.triggered.connect(self._hide_to_tray)
         window_menu.addAction(hide_now_action)
 
-        theme_action = QAction("切换暗色 / 亮色主题", self)
+        theme_action = QAction("切换暗色 / 亮色外观", self)
         theme_action.triggered.connect(self._toggle_theme)
         window_menu.addAction(theme_action)
 
@@ -558,7 +639,7 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         target = app if isinstance(app, QApplication) else self
         self._theme_name = apply_theme(target, self._theme_name)
-        self.theme_btn.setText("亮色主题" if self._theme_name == "dark" else "暗色主题")
+        self.theme_btn.setText("  切换亮色外观" if self._theme_name == "dark" else "  切换暗色外观")
         self._rebuild_pill_bar()
         self._rebuild_log_view()
         if self.active_instance_name in self.instances:
@@ -606,32 +687,27 @@ class MainWindow(QMainWindow):
         cfg_path = InstanceState.next_config_path(s.config_path for s in self.instances.values())
         state = self._create_instance(name, cfg_path)
         self.schedule_manager.set_schedule(state.name, state.schedule)
-        self.instance_tabs.addTab(name)
-        self.instance_tabs.setCurrentIndex(self.instance_tabs.count() - 1)
+        self.active_instance_name = name
         self._rebuild_pill_bar()
+        self._sync_instance_ui()
         self._append_log(f"[INFO] 已创建新实例: {name} ({cfg_path.name})")
 
     def _on_tab_context_menu(self, pos: QPoint) -> None:
-        tab_index = self.instance_tabs.tabAt(pos)
-        if tab_index < 0:
+        item = self.sidebar_instances.itemAt(pos)
+        if item is None:
             return
-        name = self.instance_tabs.tabText(tab_index)
+        row = self.sidebar_instances.row(item)
+        name = item.data(Qt.UserRole) or item.text()
         menu = QMenu(self)
         rename_act = menu.addAction("重命名实例...")
         delete_act = menu.addAction("删除实例")
         delete_act.setEnabled(len(self.instances) > 1)
 
-        chosen = menu.exec(self.instance_tabs.mapToGlobal(pos))
+        chosen = menu.exec(self.sidebar_instances.mapToGlobal(pos))
         if chosen == rename_act:
-            self._rename_instance(tab_index, name)
+            self._rename_instance(row, name)
         elif chosen == delete_act:
-            self._delete_instance(tab_index, name)
-
-    def _on_tab_close_requested(self, tab_index: int) -> None:
-        if tab_index < 0:
-            return
-        name = self.instance_tabs.tabText(tab_index)
-        self._delete_instance(tab_index, name)
+            self._delete_instance(row, name)
 
     def _rename_instance(self, tab_index: int, old_name: str) -> None:
         state = self.instances.get(old_name)
@@ -652,13 +728,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "名称重复", f"实例名称 '{cleaned}' 已存在。")
             return
 
-        # Preserve dictionary ordering
         rebuilt: dict[str, InstanceState] = {}
         for k, v in self.instances.items():
-            if k == old_name:
-                rebuilt[cleaned] = v
-            else:
-                rebuilt[k] = v
+            rebuilt[cleaned if k == old_name else k] = v
         self.instances = rebuilt
         state.rename(cleaned)
         self.schedule_manager.rename_instance(old_name, cleaned)
@@ -666,7 +738,6 @@ class MainWindow(QMainWindow):
 
         if self.active_instance_name == old_name:
             self.active_instance_name = cleaned
-        self.instance_tabs.setTabText(tab_index, cleaned)
         self._rebuild_pill_bar()
         self._sync_device_labels()
         self._append_log(f"[INFO] 实例已重命名: {old_name} -> {cleaned}")
@@ -704,12 +775,9 @@ class MainWindow(QMainWindow):
         del self.instances[name]
         state.delete_config_file()
 
-        self.instance_tabs.blockSignals(True)
-        self.instance_tabs.removeTab(tab_index)
-        new_idx = min(tab_index, self.instance_tabs.count() - 1)
-        self.instance_tabs.setCurrentIndex(new_idx)
-        self.active_instance_name = self.instance_tabs.tabText(new_idx)
-        self.instance_tabs.blockSignals(False)
+        names = list(self.instances.keys())
+        new_idx = min(max(0, tab_index), len(names) - 1)
+        self.active_instance_name = names[new_idx]
 
         self._rebuild_pill_bar()
         self._sync_instance_ui()
@@ -721,12 +789,6 @@ class MainWindow(QMainWindow):
         return "idle"
 
     def _rebuild_pill_bar(self) -> None:
-        while self.pill_layout.count() > 0:
-            child = self.pill_layout.takeAt(0)
-            widget = child.widget()
-            if widget is not None:
-                widget.deleteLater()
-
         palette = get_palette(self._theme_name)
         dot_colors = {
             "running": palette["dot_running"],
@@ -735,30 +797,59 @@ class MainWindow(QMainWindow):
         }
         status_names = {"running": "运行中", "paused": "已暂停", "idle": "空闲"}
 
+        self.sidebar_instances.blockSignals(True)
+        self.sidebar_instances.clear()
+        active_row = 0
         for idx, (name, state) in enumerate(self.instances.items()):
             st = self._instance_status_state(state)
-            btn = QPushButton(name)
-            btn.setIcon(_make_dot_icon(dot_colors[st]))
-            btn.setToolTip(f"{name}: {status_names[st]}")
-            set_button_style(btn, "pillActive" if name == self.active_instance_name else "pill")
-            btn.clicked.connect(lambda _checked=False, i=idx: self.instance_tabs.setCurrentIndex(i))
-            self.pill_layout.addWidget(btn)
+            li = QListWidgetItem(_make_dot_icon(dot_colors[st]), name)
+            li.setData(Qt.UserRole, name)
+            li.setToolTip(f"{name} · {status_names[st]} ({state.config_path.name})")
+            self.sidebar_instances.addItem(li)
+            if name == self.active_instance_name:
+                active_row = idx
+        if self.sidebar_instances.count() > 0:
+            self.sidebar_instances.setCurrentRow(active_row)
+        self.sidebar_instances.blockSignals(False)
+        if hasattr(self, "instance_title"):
+            self.instance_title.setText(self.active_instance_name or "AutoScriptEngine")
 
-        self.pill_layout.addStretch(1)
-
-    def _on_instance_tab_changed(self, index: int) -> None:
-        if index < 0:
+    def _on_instance_tab_changed(self, row: int) -> None:
+        if row < 0:
             return
-        name = self.instance_tabs.tabText(index)
-        if name not in self.instances:
+        li = self.sidebar_instances.item(row)
+        if li is None:
+            return
+        name = li.data(Qt.UserRole) or li.text()
+        if name not in self.instances or name == self.active_instance_name:
             return
         if self.active_instance_name in self.instances:
             self.instances[self.active_instance_name].save_config()
         self.active_instance_name = name
-        self._rebuild_pill_bar()
+        self.instance_title.setText(name)
         self._sync_instance_ui()
         if self.log_scope_combo.currentData() == "current":
             self._rebuild_log_view()
+
+    def _show_validation_details(self) -> None:
+        ok, errors, warnings = self._last_validation
+        if ok and not warnings:
+            QMessageBox.information(self, "任务校验通过", "当前任务 JSON 结构合法，所有引用的模板图片也均已就位。")
+            return
+        parts: list[str] = []
+        if errors:
+            parts.append(f"【{len(errors)} 个错误 — 需修复后才能正常运行】")
+            parts.extend(f"• {e}" for e in errors)
+            parts.append("")
+        if warnings:
+            parts.append(
+                f"【{len(warnings)} 个警告 — JSON 结构合法，但以下本地模板 PNG 尚未放置】\n"
+                "提示：可在右侧实时预览中点击「框选 ROI」→「保存模板」直接截取对应图片："
+            )
+            parts.extend(f"• {w}" for w in warnings[:30])
+            if len(warnings) > 30:
+                parts.append(f"... 共 {len(warnings)} 项警告")
+        QMessageBox.information(self, "任务校验详情", "\n".join(parts))
 
     # =========================================================================
     # Sync UI for active instance

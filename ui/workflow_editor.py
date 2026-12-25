@@ -1,13 +1,15 @@
 """Interactive visual JSON workflow editor for AutoScriptEngine v2 tasks.
 
-Provides:
-- Interactive QGraphicsView node-flow canvas with draggable step cards,
-  directed Bezier edges (next/onFailure/onTimeout/onTrue/onFalse/body),
-  BFS layered auto-layout, zoom/pan, and node context menus.
-- Structured Step Inspector (action, recognizer, ROI with live import from
-  MainWindow's PreviewCanvas, timing/retries/offset/repeat, transitions, params).
-- Global Metadata / Defaults / $vars / Watchdogs editor.
-- Bi-directional JSON source editor + live validation via tools/validate_tasks.py.
+Features:
+- Apple/macOS-styled QGraphicsView node-flow canvas with subtle dot grid,
+  draggable step cards, and BFS layered auto-layout.
+- Direct drag-to-connect ports on nodes (bottom blue port = next, right red port = onFailure),
+  selectable edges with Delete/Backspace/context-menu removal.
+- Full Undo / Redo stack (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z) across all edits.
+- Subgraph collapse & expand per node (click collapse pill or right-click) with
+  collapsed step count badge (+N) and automatic boundary edge re-routing.
+- Structured Step Inspector (with live ROI import from MainWindow PreviewCanvas),
+  Global/Vars/Watchdog editor, and bi-directional JSON source + live validation.
 """
 
 from __future__ import annotations
@@ -25,10 +27,15 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QKeyEvent,
+    QKeySequence,
+    QMouseEvent,
     QPainter,
     QPainterPath,
+    QPainterPathStroker,
     QPen,
     QPolygonF,
+    QShortcut,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -121,30 +128,30 @@ TEMPLATE_METHODS = [
 TRANSITION_KEYS = ("next", "onFailure", "onTimeout", "onTrue", "onFalse", "body", "nextOnHighestPriority")
 
 EDGE_STYLES: dict[str, tuple[str, Qt.PenStyle, str]] = {
-    "next": ("#38bdf8", Qt.SolidLine, "next"),
-    "onFailure": ("#f87171", Qt.DashLine, "fail"),
-    "onTimeout": ("#fb923c", Qt.DashLine, "timeout"),
-    "onTrue": ("#34d399", Qt.SolidLine, "true"),
-    "onFalse": ("#f472b6", Qt.DashLine, "false"),
-    "body": ("#a78bfa", Qt.DashDotLine, "loop"),
-    "nextOnHighestPriority": ("#facc15", Qt.DashLine, "top"),
+    "next": ("#0A84FF", Qt.SolidLine, "next"),
+    "onFailure": ("#FF453A", Qt.DashLine, "fail"),
+    "onTimeout": ("#FF9F0A", Qt.DashLine, "timeout"),
+    "onTrue": ("#30D158", Qt.SolidLine, "true"),
+    "onFalse": ("#FF375F", Qt.DashLine, "false"),
+    "body": ("#BF5AF2", Qt.DashDotLine, "loop"),
+    "nextOnHighestPriority": ("#FFD60A", Qt.DashLine, "top"),
 }
 
 
-def _header_color_for_action(action: str, enabled: bool) -> QColor:
+def _accent_for_action(action: str, enabled: bool) -> QColor:
     if not enabled:
-        return QColor("#475569")
+        return QColor("#636366")
     if "." in action:
-        return QColor("#d97706")  # external plugin action
+        return QColor("#FF9F0A")  # Apple Orange for external plugins
     if action in ("click", "doubleClick", "longClick", "swipe", "drag", "keyPress", "inputText"):
-        return QColor("#2563eb")
+        return QColor("#0A84FF")  # Apple Blue
     if action in ("ocr", "waitFor", "waitVanish", "screenshot"):
-        return QColor("#7c3aed")
+        return QColor("#BF5AF2")  # Apple Purple
     if action in ("branch", "loop", "callTask", "setVar"):
-        return QColor("#0d9488")
+        return QColor("#30D158")  # Apple Green
     if action == "stop":
-        return QColor("#dc2626")
-    return QColor("#334155")
+        return QColor("#FF453A")  # Apple Red
+    return QColor("#8E8E93")
 
 
 def _as_step_list(val: Any) -> list[str]:
@@ -186,31 +193,36 @@ def _new_empty_task(name: str = "NewTask") -> dict[str, Any]:
 
 
 # =============================================================================
-# Interactive Graph Items
+# Interactive Graph Items (Ports, Drag-Wire, Selectable Edges, Collapsible Nodes)
 # =============================================================================
 
 
 class EdgeItem(QGraphicsPathItem):
-    """Directed cubic Bezier edge connecting two StepNodeItems."""
+    """Selectable directed cubic Bezier edge connecting two StepNodeItems."""
 
     def __init__(
         self,
         source: StepNodeItem,
         target: StepNodeItem,
         kind: str,
+        raw_source_id: str,
+        raw_target_id: str,
         curve_offset: float = 0.0,
     ) -> None:
         super().__init__()
         self.source = source
         self.target = target
         self.kind = kind
+        self.raw_source_id = raw_source_id
+        self.raw_target_id = raw_target_id
         self.curve_offset = curve_offset
-        color_hex, pen_style, label = EDGE_STYLES.get(kind, ("#94a3b8", Qt.SolidLine, kind))
+        color_hex, pen_style, label = EDGE_STYLES.get(kind, ("#8E8E93", Qt.SolidLine, kind))
         self._color = QColor(color_hex)
-        self._pen = QPen(self._color, 2.0, pen_style, Qt.RoundCap, Qt.RoundJoin)
+        self._pen_style = pen_style
         self._label = label
         self._arrow_poly = QPolygonF()
         self._label_pos = QPointF()
+        self.setFlags(QGraphicsItem.ItemIsSelectable)
         self.setZValue(1)
         self.update_geometry()
 
@@ -219,20 +231,23 @@ class EdgeItem(QGraphicsPathItem):
         sr = self.source.sceneBoundingRect()
         tr = self.target.sceneBoundingRect()
 
-        # Connect bottom of source -> top of target (or side if same row / backward loop)
         if self.source is self.target:
             p1 = QPointF(sr.right(), sr.center().y() - 12)
             p2 = QPointF(sr.right(), sr.center().y() + 12)
-            c1 = QPointF(sr.right() + 70, sr.top() - 25)
-            c2 = QPointF(sr.right() + 70, sr.bottom() + 25)
+            c1 = QPointF(sr.right() + 72, sr.top() - 24)
+            c2 = QPointF(sr.right() + 72, sr.bottom() + 24)
+        elif self.kind in ("onFailure", "onTimeout"):
+            p1 = QPointF(sr.right(), sr.center().y())
+            p2 = QPointF(tr.center().x(), tr.top())
+            c1 = QPointF(p1.x() + 64, p1.y())
+            c2 = QPointF(p2.x(), p2.y() - 56)
         elif tr.top() >= sr.bottom() - 10:
             p1 = QPointF(sr.center().x() + self.curve_offset * 14, sr.bottom())
             p2 = QPointF(tr.center().x() + self.curve_offset * 14, tr.top())
-            dy = max(45.0, (p2.y() - p1.y()) * 0.45)
-            c1 = QPointF(p1.x() + self.curve_offset * 25, p1.y() + dy)
-            c2 = QPointF(p2.x() + self.curve_offset * 25, p2.y() - dy)
+            dy = max(44.0, (p2.y() - p1.y()) * 0.45)
+            c1 = QPointF(p1.x() + self.curve_offset * 24, p1.y() + dy)
+            c2 = QPointF(p2.x() + self.curve_offset * 24, p2.y() - dy)
         else:
-            # Side / upward back-edge
             right_side = tr.center().x() >= sr.center().x()
             p1 = QPointF(sr.right() if right_side else sr.left(), sr.center().y())
             p2 = QPointF(tr.left() if right_side else tr.right(), tr.center().y())
@@ -245,9 +260,7 @@ class EdgeItem(QGraphicsPathItem):
         path.cubicTo(c1, c2, p2)
         self.setPath(path)
 
-        # Compute tangent at end for arrowhead
-        t = 0.98
-        pt_before = path.pointAtPercent(t)
+        pt_before = path.pointAtPercent(0.97)
         angle = math.atan2(p2.y() - pt_before.y(), p2.x() - pt_before.x())
         arrow_len = 10.0
         a1 = QPointF(
@@ -262,55 +275,72 @@ class EdgeItem(QGraphicsPathItem):
         self._label_pos = path.pointAtPercent(0.5)
         self.update()
 
+    def shape(self) -> QPainterPath:
+        stroker = QPainterPathStroker()
+        stroker.setWidth(14.0)
+        return stroker.createStroke(self.path())
+
     def boundingRect(self) -> QRectF:
-        return super().boundingRect().adjusted(-28, -16, 28, 16)
+        return super().boundingRect().adjusted(-30, -18, 30, 18)
 
     def paint(self, painter: QPainter, option: Any, widget: QWidget | None = None) -> None:
         painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setPen(self._pen)
+        selected = self.isSelected()
+        width = 3.2 if selected else 2.0
+        color = QColor("#FFFFFF") if selected else self._color
+
+        pen = QPen(color, width, self._pen_style, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(self.path())
 
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(self._color))
+        painter.setBrush(QBrush(color))
         painter.drawPolygon(self._arrow_poly)
 
-        if self.kind != "next":
+        if self.kind != "next" or selected:
             font = QFont()
             font.setPointSize(8)
             font.setBold(True)
             painter.setFont(font)
             fm = QFontMetrics(font)
-            tw = fm.horizontalAdvance(self._label) + 10
+            tw = fm.horizontalAdvance(self._label) + 12
             th = fm.height() + 4
             rect = QRectF(self._label_pos.x() - tw / 2, self._label_pos.y() - th / 2, tw, th)
-            painter.setBrush(QColor(15, 23, 42, 225))
-            painter.setPen(QPen(self._color, 1.0))
-            painter.drawRoundedRect(rect, 4, 4)
-            painter.setPen(self._color)
+            painter.setBrush(QColor(28, 28, 30, 235))
+            painter.setPen(QPen(color, 1.0))
+            painter.drawRoundedRect(rect, 5, 5)
+            painter.setPen(color)
             painter.drawText(rect, Qt.AlignCenter, self._label)
 
 
 class StepNodeItem(QGraphicsItem):
-    """Draggable step node card on the workflow graph."""
+    """Apple-styled draggable node card with input/output ports and collapse pill."""
 
-    WIDTH = 224
-    HEIGHT = 86
+    WIDTH = 236
+    HEIGHT = 92
+    PORT_RADIUS = 6.5
 
     def __init__(
         self,
         step_id: str,
         step_data: dict[str, Any],
         is_entry: bool,
+        has_children: bool,
+        collapsed_count: int,
         on_moved: Callable[[str, QPointF], None],
         on_selected: Callable[[str], None],
+        on_toggle_collapse: Callable[[str], None],
     ) -> None:
         super().__init__()
         self.step_id = step_id
         self.step_data = step_data
         self.is_entry = is_entry
+        self.has_children = has_children
+        self.collapsed_count = collapsed_count
         self._on_moved = on_moved
         self._on_selected = on_selected
+        self._on_toggle_collapse = on_toggle_collapse
         self.edges: list[EdgeItem] = []
 
         self.setFlags(
@@ -318,10 +348,40 @@ class StepNodeItem(QGraphicsItem):
             | QGraphicsItem.ItemIsSelectable
             | QGraphicsItem.ItemSendsGeometryChanges
         )
+        self.setAcceptHoverEvents(True)
         self.setZValue(5)
 
     def boundingRect(self) -> QRectF:
+        return QRectF(-8, -8, self.WIDTH + 16, self.HEIGHT + 16)
+
+    def card_rect(self) -> QRectF:
         return QRectF(0, 0, self.WIDTH, self.HEIGHT)
+
+    def input_port_center(self) -> QPointF:
+        return QPointF(self.WIDTH / 2.0, 0.0)
+
+    def next_port_center(self) -> QPointF:
+        return QPointF(self.WIDTH / 2.0, float(self.HEIGHT))
+
+    def fail_port_center(self) -> QPointF:
+        return QPointF(float(self.WIDTH), self.HEIGHT / 2.0)
+
+    def collapse_pill_rect(self) -> QRectF:
+        return QRectF(self.WIDTH - 58, 7, 50, 18)
+
+    def hit_output_port(self, scene_pos: QPointF) -> str | None:
+        """Returns 'next' or 'onFailure' if scene_pos hits an output port."""
+        local = self.mapFromScene(scene_pos)
+        if (local - self.next_port_center()).manhattanLength() <= 14.0:
+            return "next"
+        if (local - self.fail_port_center()).manhattanLength() <= 14.0:
+            return "onFailure"
+        return None
+
+    def hit_collapse_pill(self, scene_pos: QPointF) -> bool:
+        if not self.has_children and self.collapsed_count <= 0:
+            return False
+        return self.collapse_pill_rect().contains(self.mapFromScene(scene_pos))
 
     def _recognizer_summary(self) -> str:
         rec = self.step_data.get("recognizer")
@@ -339,75 +399,117 @@ class StepNodeItem(QGraphicsItem):
 
     def paint(self, painter: QPainter, option: Any, widget: QWidget | None = None) -> None:
         painter.setRenderHint(QPainter.Antialiasing, True)
-        rect = self.boundingRect()
+        rect = self.card_rect()
         action = str(self.step_data.get("action", "noop"))
         enabled = bool(self.step_data.get("enabled", True))
-        header_color = _header_color_for_action(action, enabled)
+        accent = _accent_for_action(action, enabled)
 
-        # Card background
-        bg_color = QColor("#1e293b") if enabled else QColor("#111827")
-        border_color = QColor("#38bdf8") if self.isSelected() else (
-            QColor("#22c55e") if self.is_entry else QColor("#334155")
+        # Subtle macOS drop-shadow halo
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 70))
+        painter.drawRoundedRect(rect.translated(0, 3), 12, 12)
+
+        # Card surface
+        bg_color = QColor("#262629") if enabled else QColor("#1D1D20")
+        border_color = QColor("#0A84FF") if self.isSelected() else (
+            QColor("#30D158") if self.is_entry else QColor("#3A3A3F")
         )
-        border_w = 2.6 if self.isSelected() else (2.2 if self.is_entry else 1.2)
+        border_w = 2.4 if self.isSelected() else (1.8 if self.is_entry else 1.1)
 
         painter.setBrush(QBrush(bg_color))
         painter.setPen(QPen(border_color, border_w))
-        painter.drawRoundedRect(rect, 9, 9)
+        painter.drawRoundedRect(rect, 12, 12)
 
-        # Header band
-        header_rect = QRectF(1, 1, self.WIDTH - 2, 26)
-        header_path = QPainterPath()
-        header_path.addRoundedRect(header_rect, 8, 8)
-        painter.fillPath(header_path, QBrush(header_color))
+        # Left accent bar (Apple clean accent stripe)
+        stripe = QRectF(1.5, 10, 4.0, self.HEIGHT - 20)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(accent))
+        painter.drawRoundedRect(stripe, 2, 2)
 
-        # Step ID in header
+        # Step ID title
         title_font = QFont()
         title_font.setPointSize(9)
         title_font.setBold(True)
         painter.setFont(title_font)
-        painter.setPen(QColor("#f8fafc"))
+        painter.setPen(QColor("#F5F5F7") if enabled else QColor("#8E8E93"))
         fm = QFontMetrics(title_font)
-        badge_space = 50 if self.is_entry else 8
-        elided_id = fm.elidedText(self.step_id, Qt.ElideRight, self.WIDTH - 16 - badge_space)
-        painter.drawText(QRectF(8, 2, self.WIDTH - 16 - badge_space, 24), Qt.AlignVCenter | Qt.AlignLeft, elided_id)
 
-        if self.is_entry:
-            badge_rect = QRectF(self.WIDTH - 52, 5, 44, 17)
-            painter.setBrush(QColor("#15803d"))
-            painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(badge_rect, 4, 4)
-            bf = QFont()
-            bf.setPointSize(7)
-            bf.setBold(True)
+        right_reserved = 64 if (self.has_children or self.collapsed_count > 0 or self.is_entry) else 12
+        elided_id = fm.elidedText(self.step_id, Qt.ElideRight, int(self.WIDTH - 18 - right_reserved))
+        painter.drawText(QRectF(14, 7, self.WIDTH - 18 - right_reserved, 22), Qt.AlignVCenter | Qt.AlignLeft, elided_id)
+
+        # Collapse pill OR Entry badge in top-right
+        if self.collapsed_count > 0:
+            pill = self.collapse_pill_rect()
+            painter.setBrush(QColor(10, 132, 255, 55))
+            painter.setPen(QPen(QColor("#0A84FF"), 1.0))
+            painter.drawRoundedRect(pill, 9, 9)
+            bf = QFont(); bf.setPointSize(7); bf.setBold(True)
             painter.setFont(bf)
-            painter.setPen(QColor("#dcfce7"))
-            painter.drawText(badge_rect, Qt.AlignCenter, "ENTRY")
+            painter.setPen(QColor("#66B2FF"))
+            painter.drawText(pill, Qt.AlignCenter, f"▸ +{self.collapsed_count}")
+        elif self.has_children:
+            pill = self.collapse_pill_rect()
+            painter.setBrush(QColor(255, 255, 255, 14))
+            painter.setPen(QPen(QColor("#48484E"), 1.0))
+            painter.drawRoundedRect(pill, 9, 9)
+            bf = QFont(); bf.setPointSize(7)
+            painter.setFont(bf)
+            painter.setPen(QColor("#AEAEB2"))
+            painter.drawText(pill, Qt.AlignCenter, "▾ 折叠")
+        elif self.is_entry:
+            pill = self.collapse_pill_rect()
+            painter.setBrush(QColor(48, 209, 88, 45))
+            painter.setPen(QPen(QColor("#30D158"), 1.0))
+            painter.drawRoundedRect(pill, 9, 9)
+            bf = QFont(); bf.setPointSize(7); bf.setBold(True)
+            painter.setFont(bf)
+            painter.setPen(QColor("#5CE07E"))
+            painter.drawText(pill, Qt.AlignCenter, "ENTRY")
 
-        # Action + recognizer line
+        # Action badge + recognizer line
         body_font = QFont()
         body_font.setPointSize(8)
         painter.setFont(body_font)
-        painter.setPen(QColor("#cbd5e1") if enabled else QColor("#64748b"))
-        rec_str = self._recognizer_summary()
-        line1 = f"[{action}]  {rec_str}" if rec_str else f"[{action}]"
         fm_body = QFontMetrics(body_font)
+        rec_str = self._recognizer_summary()
+        line1 = f"{action}  ·  {rec_str}" if rec_str else action
+        painter.setPen(accent if enabled else QColor("#636366"))
         painter.drawText(
-            QRectF(8, 31, self.WIDTH - 16, 20),
+            QRectF(14, 33, self.WIDTH - 24, 20),
             Qt.AlignVCenter | Qt.AlignLeft,
-            fm_body.elidedText(line1, Qt.ElideRight, self.WIDTH - 16),
+            fm_body.elidedText(line1, Qt.ElideRight, int(self.WIDTH - 24)),
         )
 
         # Description line
         desc = str(self.step_data.get("description", ""))
+        if self.is_entry and (self.has_children or self.collapsed_count > 0):
+            desc = f"[入口] {desc}"
         if not enabled:
             desc = f"(已禁用) {desc}"
-        painter.setPen(QColor("#94a3b8"))
+        painter.setPen(QColor("#98989D"))
         painter.drawText(
-            QRectF(8, 54, self.WIDTH - 16, 24),
+            QRectF(14, 57, self.WIDTH - 24, 22),
             Qt.AlignVCenter | Qt.AlignLeft,
-            fm_body.elidedText(desc or "—", Qt.ElideRight, self.WIDTH - 16),
+            fm_body.elidedText(desc or "—", Qt.ElideRight, int(self.WIDTH - 24)),
         )
+
+        # ---- Connection Ports ----
+        # Input port (top center)
+        r = self.PORT_RADIUS - 1.5
+        painter.setBrush(QColor("#262629"))
+        painter.setPen(QPen(QColor("#636366"), 1.5))
+        painter.drawEllipse(self.input_port_center(), r, r)
+
+        # Output 'next' port (bottom center, Apple Blue)
+        painter.setBrush(QColor("#0A84FF"))
+        painter.setPen(QPen(QColor("#18181A"), 1.8))
+        painter.drawEllipse(self.next_port_center(), self.PORT_RADIUS - 1.0, self.PORT_RADIUS - 1.0)
+
+        # Output 'onFailure' port (right center, Apple Coral)
+        painter.setBrush(QColor("#FF453A"))
+        painter.setPen(QPen(QColor("#18181A"), 1.8))
+        painter.drawEllipse(self.fail_port_center(), self.PORT_RADIUS - 1.5, self.PORT_RADIUS - 1.5)
 
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:
         if change == QGraphicsItem.ItemPositionHasChanged:
@@ -420,9 +522,13 @@ class StepNodeItem(QGraphicsItem):
 
 
 class WorkflowGraphView(QGraphicsView):
-    """Interactive zoomable/pannable graph view with context menu."""
+    """Zoomable/pannable Apple-styled dot-grid canvas with drag-to-connect wiring."""
 
     node_context_requested = Signal(str, QPointF)
+    edge_context_requested = Signal(object, QPointF)
+    wire_connected = Signal(str, str, str)  # src_step_id, dst_step_id, edge_kind
+    delete_selected_edges = Signal()
+    collapse_toggled = Signal(str)
 
     def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None) -> None:
         super().__init__(scene, parent)
@@ -430,7 +536,113 @@ class WorkflowGraphView(QGraphicsView):
         self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
         self.setDragMode(QGraphicsView.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
-        self.setBackgroundBrush(QColor("#0b1120"))
+        self.setBackgroundBrush(QColor("#161618"))
+        self.setStyleSheet("border: 1px solid #2C2C30; border-radius: 12px;")
+
+        self._wiring_source: StepNodeItem | None = None
+        self._wiring_kind: str = "next"
+        self._temp_wire: QGraphicsPathItem | None = None
+
+    def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
+        super().drawBackground(painter, rect)
+        # Subtle macOS dot grid
+        grid = 24
+        left = int(math.floor(rect.left() / grid) * grid)
+        top = int(math.floor(rect.top() / grid) * grid)
+        painter.setPen(QPen(QColor("#2A2A2F"), 1.5))
+        points: list[QPointF] = []
+        x = left
+        while x < rect.right():
+            y = top
+            while y < rect.bottom():
+                points.append(QPointF(x, y))
+                y += grid
+            x += grid
+        if points:
+            painter.drawPoints(points)
+
+    def _find_node_at(self, scene_pos: QPointF) -> StepNodeItem | None:
+        for item in self.scene().items(scene_pos):
+            if isinstance(item, StepNodeItem):
+                return item
+        return None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton:
+            scene_pos = self.mapToScene(event.pos())
+            node = self._find_node_at(scene_pos)
+            if node is not None:
+                # 1. Check collapse pill click
+                if node.hit_collapse_pill(scene_pos):
+                    self.collapse_toggled.emit(node.step_id)
+                    event.accept()
+                    return
+                # 2. Check output port drag-wire start
+                port_kind = node.hit_output_port(scene_pos)
+                if port_kind is not None:
+                    self._wiring_source = node
+                    self._wiring_kind = port_kind
+                    self.setDragMode(QGraphicsView.NoDrag)
+                    color = QColor("#0A84FF" if port_kind == "next" else "#FF453A")
+                    wire = QGraphicsPathItem()
+                    wire.setPen(QPen(color, 2.4, Qt.DashLine, Qt.RoundCap))
+                    wire.setZValue(20)
+                    self.scene().addItem(wire)
+                    self._temp_wire = wire
+                    self._update_temp_wire(scene_pos)
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def _update_temp_wire(self, cursor_scene_pos: QPointF) -> None:
+        if not self._wiring_source or not self._temp_wire:
+            return
+        start = self._wiring_source.mapToScene(
+            self._wiring_source.next_port_center()
+            if self._wiring_kind == "next"
+            else self._wiring_source.fail_port_center()
+        )
+        end = cursor_scene_pos
+        path = QPainterPath(start)
+        dy = max(40.0, abs(end.y() - start.y()) * 0.45)
+        if self._wiring_kind == "next":
+            path.cubicTo(QPointF(start.x(), start.y() + dy), QPointF(end.x(), end.y() - dy), end)
+        else:
+            path.cubicTo(QPointF(start.x() + 60, start.y()), QPointF(end.x(), end.y() - 50), end)
+        self._temp_wire.setPath(path)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._wiring_source is not None:
+            self._update_temp_wire(self.mapToScene(event.pos()))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._wiring_source is not None and event.button() == Qt.LeftButton:
+            scene_pos = self.mapToScene(event.pos())
+            target = self._find_node_at(scene_pos)
+            src = self._wiring_source
+            kind = self._wiring_kind
+
+            if self._temp_wire is not None:
+                self.scene().removeItem(self._temp_wire)
+                self._temp_wire = None
+            self._wiring_source = None
+            self.setDragMode(QGraphicsView.ScrollHandDrag)
+
+            if target is not None and target is not src:
+                self.wire_connected.emit(src.step_id, target.step_id, kind)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            self.delete_selected_edges.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         if event.modifiers() & Qt.ControlModifier:
@@ -445,6 +657,9 @@ class WorkflowGraphView(QGraphicsView):
         if isinstance(item, StepNodeItem):
             self.node_context_requested.emit(item.step_id, event.globalPos())
             return
+        if isinstance(item, EdgeItem):
+            self.edge_context_requested.emit(item, event.globalPos())
+            return
         super().contextMenuEvent(event)
 
 
@@ -454,9 +669,11 @@ class WorkflowGraphView(QGraphicsView):
 
 
 class WorkflowEditorDialog(QDialog):
-    """Full visual JSON workflow editor integrated with AutoScriptEngine."""
+    """Full Apple-styled visual JSON workflow editor with drag-wire, undo/redo, and collapse."""
 
     task_saved = Signal(str)  # filename saved inside tasks/
+
+    MAX_HISTORY = 60
 
     def __init__(
         self,
@@ -465,8 +682,8 @@ class WorkflowEditorDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("可视化流程编辑器 (AutoScriptEngine v2)")
-        self.resize(1420, 880)
+        self.setWindowTitle("可视化流程编辑器 · AutoScriptEngine")
+        self.resize(1440, 890)
         self.setWindowFlags(self.windowFlags() | Qt.WindowMaximizeButtonHint | Qt.WindowMinimizeButtonHint)
 
         self._roi_provider = roi_provider
@@ -475,10 +692,15 @@ class WorkflowEditorDialog(QDialog):
         self._selected_step_id: str | None = None
         self._node_positions: dict[str, QPointF] = {}
         self._nodes: dict[str, StepNodeItem] = {}
+        self._collapsed_roots: set[str] = set()
+        self._hidden_by_root: dict[str, set[str]] = {}
+        self._undo_stack: list[dict[str, Any]] = []
+        self._redo_stack: list[dict[str, Any]] = []
         self._loading_form = False
         self._dirty = False
 
         self._build_ui()
+        self._setup_shortcuts()
 
         if initial_file and initial_file.exists():
             self.load_file(initial_file)
@@ -486,27 +708,142 @@ class WorkflowEditorDialog(QDialog):
             self._refresh_all(auto_layout=True)
 
     # -------------------------------------------------------------------------
+    # Undo / Redo Snapshot Management
+    # -------------------------------------------------------------------------
+
+    def _capture_snapshot(self) -> dict[str, Any]:
+        return {
+            "data": copy.deepcopy(self._data),
+            "positions": {k: (p.x(), p.y()) for k, p in self._node_positions.items()},
+            "collapsed": set(self._collapsed_roots),
+            "selected": self._selected_step_id,
+        }
+
+    def _restore_snapshot(self, snap: dict[str, Any]) -> None:
+        self._data = copy.deepcopy(snap["data"])
+        self._node_positions = {k: QPointF(x, y) for k, (x, y) in snap["positions"].items()}
+        self._collapsed_roots = set(snap["collapsed"])
+        self._selected_step_id = snap["selected"]
+        self._dirty = True
+        self._refresh_all(auto_layout=False)
+
+    def _push_undo(self) -> None:
+        self._undo_stack.append(self._capture_snapshot())
+        if len(self._undo_stack) > self.MAX_HISTORY:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._sync_undo_buttons()
+
+    def _sync_undo_buttons(self) -> None:
+        if hasattr(self, "btn_undo"):
+            self.btn_undo.setEnabled(len(self._undo_stack) > 0)
+            self.btn_redo.setEnabled(len(self._redo_stack) > 0)
+
+    def undo(self) -> None:
+        if not self._undo_stack:
+            return
+        self._redo_stack.append(self._capture_snapshot())
+        snap = self._undo_stack.pop()
+        self._restore_snapshot(snap)
+        self._sync_undo_buttons()
+
+    def redo(self) -> None:
+        if not self._redo_stack:
+            return
+        self._undo_stack.append(self._capture_snapshot())
+        snap = self._redo_stack.pop()
+        self._restore_snapshot(snap)
+        self._sync_undo_buttons()
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence.Undo, self, activated=self.undo)
+        QShortcut(QKeySequence.Redo, self, activated=self.redo)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, activated=self.redo)
+        QShortcut(QKeySequence.Save, self, activated=self._on_save)
+
+    # -------------------------------------------------------------------------
+    # Subgraph Collapse Helpers
+    # -------------------------------------------------------------------------
+
+    def _compute_downstream_nodes(self, root_id: str) -> set[str]:
+        """Find all steps reachable downstream from root_id (excluding root_id and entry)."""
+        steps = self._data.get("steps") or {}
+        if root_id not in steps:
+            return set()
+        entries = set(_as_step_list(self._data.get("entry")))
+        visited: set[str] = set()
+        q: deque[str] = deque()
+
+        root_step = steps.get(root_id)
+        if isinstance(root_step, dict):
+            for k in TRANSITION_KEYS:
+                for nxt in _as_step_list(root_step.get(k)):
+                    if nxt in steps and nxt != root_id and nxt not in entries and nxt not in visited:
+                        visited.add(nxt)
+                        q.append(nxt)
+
+        while q:
+            cur = q.popleft()
+            sdata = steps.get(cur)
+            if not isinstance(sdata, dict):
+                continue
+            for k in TRANSITION_KEYS:
+                for nxt in _as_step_list(sdata.get(k)):
+                    if nxt in steps and nxt != root_id and nxt not in entries and nxt not in visited:
+                        visited.add(nxt)
+                        q.append(nxt)
+        return visited
+
+    def _toggle_collapse_node(self, step_id: str) -> None:
+        self._push_undo()
+        if step_id in self._collapsed_roots:
+            self._collapsed_roots.remove(step_id)
+        else:
+            if self._compute_downstream_nodes(step_id):
+                self._collapsed_roots.add(step_id)
+        self._rebuild_graph(auto_layout=False)
+
+    def _expand_all_subgraphs(self) -> None:
+        if not self._collapsed_roots:
+            return
+        self._push_undo()
+        self._collapsed_roots.clear()
+        self._rebuild_graph(auto_layout=False)
+
+    # -------------------------------------------------------------------------
     # UI Construction
     # -------------------------------------------------------------------------
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(8)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(10)
 
         # ---- Top Toolbar ----
         bar = QHBoxLayout()
         bar.setSpacing(6)
 
         self.file_label = QLabel("未保存任务")
-        self.file_label.setStyleSheet("font-weight: 700;")
+        self.file_label.setStyleSheet("font-size: 15px; font-weight: 700;")
         bar.addWidget(self.file_label)
 
-        self.val_badge = QLabel("未校验")
+        self.val_badge = QPushButton("未校验")
+        self.val_badge.setCursor(Qt.PointingHandCursor)
         set_badge_style(self.val_badge, "muted")
+        self.val_badge.clicked.connect(self._run_validation_and_show)
         bar.addWidget(self.val_badge)
 
         bar.addStretch(1)
+
+        self.btn_undo = QPushButton("撤销")
+        self.btn_undo.setToolTip("撤销 (Ctrl+Z)")
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.clicked.connect(self.undo)
+
+        self.btn_redo = QPushButton("重做")
+        self.btn_redo.setToolTip("重做 (Ctrl+Y)")
+        self.btn_redo.setEnabled(False)
+        self.btn_redo.clicked.connect(self.redo)
 
         btn_new = QPushButton("新建")
         btn_new.clicked.connect(self._on_new)
@@ -518,23 +855,41 @@ class WorkflowEditorDialog(QDialog):
         btn_save_as = QPushButton("另存为")
         btn_save_as.clicked.connect(self._on_save_as)
 
-        btn_add = QPushButton("+ 新增步骤")
+        btn_add = QPushButton("+ 步骤")
         set_button_style(btn_add, "success")
         btn_add.clicked.connect(self._on_add_step)
-        btn_dup = QPushButton("复制步骤")
+        btn_dup = QPushButton("复制")
         btn_dup.clicked.connect(self._on_duplicate_step)
-        btn_del = QPushButton("删除步骤")
+        btn_del = QPushButton("删除")
         set_button_style(btn_del, "danger")
         btn_del.clicked.connect(self._on_delete_step)
 
-        btn_layout = QPushButton("自动排版")
-        btn_layout.clicked.connect(self._on_auto_layout)
-        btn_fit = QPushButton("适应画布")
-        btn_fit.clicked.connect(self._fit_view)
-        btn_validate = QPushButton("校验")
-        btn_validate.clicked.connect(self._run_validation_and_show)
+        btn_expand = QPushButton("展开子图")
+        set_button_style(btn_expand, "subtle")
+        btn_expand.clicked.connect(self._expand_all_subgraphs)
 
-        for b in (btn_new, btn_open, btn_save, btn_save_as, btn_add, btn_dup, btn_del, btn_layout, btn_fit, btn_validate):
+        btn_layout = QPushButton("自动排版")
+        set_button_style(btn_layout, "subtle")
+        btn_layout.clicked.connect(self._on_auto_layout)
+
+        btn_fit = QPushButton("适应画布")
+        set_button_style(btn_fit, "subtle")
+        btn_fit.clicked.connect(self._fit_view)
+
+        for b in (
+            self.btn_undo,
+            self.btn_redo,
+            btn_add,
+            btn_dup,
+            btn_del,
+            btn_expand,
+            btn_layout,
+            btn_fit,
+            btn_new,
+            btn_open,
+            btn_save_as,
+            btn_save,
+        ):
             bar.addWidget(b)
         root.addLayout(bar)
 
@@ -543,22 +898,27 @@ class WorkflowEditorDialog(QDialog):
         splitter.setChildrenCollapsible(False)
         root.addWidget(splitter, 1)
 
-        # Graph container
         graph_box = QWidget()
         gl = QVBoxLayout(graph_box)
         gl.setContentsMargins(0, 0, 0, 0)
-        gl.setSpacing(4)
+        gl.setSpacing(6)
         self.scene = QGraphicsScene(self)
         self.graph_view = WorkflowGraphView(self.scene)
         self.graph_view.node_context_requested.connect(self._on_node_context_menu)
+        self.graph_view.edge_context_requested.connect(self._on_edge_context_menu)
+        self.graph_view.wire_connected.connect(self._on_wire_connected)
+        self.graph_view.delete_selected_edges.connect(self._on_delete_selected_edges)
+        self.graph_view.collapse_toggled.connect(self._toggle_collapse_node)
         gl.addWidget(self.graph_view, 1)
 
-        hint = QLabel("提示：拖拽节点调整位置 · Ctrl+滚轮缩放 · 右键节点可设为入口/复制/删除 · 绿框=入口 橙色=插件动作")
-        hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        hint = QLabel(
+            "交互提示：从节点底部蓝点拖拽连线到目标节点(next) · 右侧红点拖拽连线(onFailure) · "
+            "点选连线按 Delete 删除 · 点卡片右上角折叠子图 · Ctrl+Z/Y 撤销重做 · Ctrl+滚轮缩放"
+        )
+        hint.setObjectName("mutedLabel")
         gl.addWidget(hint)
         splitter.addWidget(graph_box)
 
-        # Right Inspector Tabs
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_step_inspector_tab(), "步骤属性")
         self.tabs.addTab(self._build_global_tab(), "全局 / 变量 / Watchdog")
@@ -566,7 +926,7 @@ class WorkflowEditorDialog(QDialog):
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
-        splitter.setSizes([820, 560])
+        splitter.setSizes([840, 560])
 
     def _build_step_inspector_tab(self) -> QWidget:
         scroll = QScrollArea()
@@ -575,13 +935,12 @@ class WorkflowEditorDialog(QDialog):
         layout = QVBoxLayout(container)
         layout.setSpacing(10)
 
-        # ---- Basic info ----
         basic_group = QGroupBox("基本信息")
         bf = QFormLayout(basic_group)
 
         id_row = QHBoxLayout()
         self.step_id_edit = QLineEdit()
-        self.btn_rename_id = QPushButton("重命名 ID")
+        self.btn_rename_id = QPushButton("重命名")
         self.btn_rename_id.clicked.connect(self._on_rename_step_id)
         self.btn_set_entry = QPushButton("设为入口")
         self.btn_set_entry.clicked.connect(self._on_set_selected_as_entry)
@@ -608,7 +967,6 @@ class WorkflowEditorDialog(QDialog):
         bf.addRow("", self.step_enabled_chk)
         layout.addWidget(basic_group)
 
-        # ---- Recognizer ----
         rec_group = QGroupBox("识别器 (recognizer)")
         rf = QFormLayout(rec_group)
 
@@ -666,28 +1024,27 @@ class WorkflowEditorDialog(QDialog):
         ocr_opts_row.addWidget(self.rec_regex)
 
         self.rec_direct_edit = QLineEdit()
-        self.rec_direct_edit.setPlaceholderText("点: x,y 或 区域: x1,y1,x2,y2 (支持 0~1 比例)")
+        self.rec_direct_edit.setPlaceholderText("点: x,y 或 区域: x1,y1,x2,y2")
         self.rec_direct_edit.editingFinished.connect(self._apply_step_form)
         self.rec_direct_random = QCheckBox("区域内随机点击")
         self.rec_direct_random.setChecked(True)
         self.rec_direct_random.toggled.connect(self._apply_step_form)
 
         self.rec_extra_json = QPlainTextEdit()
-        self.rec_extra_json.setMaximumHeight(90)
+        self.rec_extra_json.setMaximumHeight(88)
         self.rec_extra_json.setPlaceholderText("color / pixel / composite 等高级识别器 JSON")
         self.btn_apply_rec_json = QPushButton("应用高级识别器 JSON")
         self.btn_apply_rec_json.clicked.connect(self._apply_step_form)
 
-        # ROI inputs + import from PreviewCanvas
         roi_box = QHBoxLayout()
-        self.roi_use = QCheckBox("启用 ROI")
+        self.roi_use = QCheckBox("启用")
         self.roi_use.toggled.connect(self._apply_step_form)
         self.roi_x = QDoubleSpinBox(); self.roi_x.setRange(0, 10000); self.roi_x.setDecimals(3)
         self.roi_y = QDoubleSpinBox(); self.roi_y.setRange(0, 10000); self.roi_y.setDecimals(3)
         self.roi_w = QDoubleSpinBox(); self.roi_w.setRange(0, 10000); self.roi_w.setDecimals(3); self.roi_w.setValue(1.0)
         self.roi_h = QDoubleSpinBox(); self.roi_h.setRange(0, 10000); self.roi_h.setDecimals(3); self.roi_h.setValue(1.0)
         for sp in (self.roi_x, self.roi_y, self.roi_w, self.roi_h):
-            sp.setFixedWidth(72)
+            sp.setFixedWidth(70)
             sp.valueChanged.connect(self._apply_step_form)
         self.btn_import_roi = QPushButton("导入主界面 ROI")
         self.btn_import_roi.clicked.connect(self._on_import_roi_from_main)
@@ -713,7 +1070,6 @@ class WorkflowEditorDialog(QDialog):
         rf.addRow("ROI 区域", roi_box)
         layout.addWidget(rec_group)
 
-        # ---- Timing, Offset, Repeat, Retries ----
         timing_group = QGroupBox("延时 / 重试 / 偏移 / 连点")
         tf = QFormLayout(timing_group)
 
@@ -735,7 +1091,7 @@ class WorkflowEditorDialog(QDialog):
             sp.valueChanged.connect(self._apply_step_form)
         row_t2.addWidget(QLabel("前延时ms")); row_t2.addWidget(self.sp_before)
         row_t2.addWidget(QLabel("后延时ms")); row_t2.addWidget(self.sp_after)
-        row_t2.addWidget(QLabel("连点次数")); row_t2.addWidget(self.sp_repeat)
+        row_t2.addWidget(QLabel("连点")); row_t2.addWidget(self.sp_repeat)
 
         row_t3 = QHBoxLayout()
         self.sp_off_x = QSpinBox(); self.sp_off_x.setRange(-4000, 4000)
@@ -750,8 +1106,7 @@ class WorkflowEditorDialog(QDialog):
         tf.addRow(row_t3)
         layout.addWidget(timing_group)
 
-        # ---- Transitions ----
-        trans_group = QGroupBox("流程跳转 (逗号分隔步骤 ID)")
+        trans_group = QGroupBox("流程跳转 (亦可在左侧画布直接拖线连接)")
         trf = QFormLayout(trans_group)
 
         self.trans_edits: dict[str, QLineEdit] = {}
@@ -767,7 +1122,7 @@ class WorkflowEditorDialog(QDialog):
             edit = QLineEdit()
             edit.editingFinished.connect(self._apply_step_form)
             picker = QComboBox()
-            picker.setFixedWidth(130)
+            picker.setFixedWidth(126)
             btn_append = QPushButton("+")
             btn_append.setFixedWidth(28)
             btn_append.clicked.connect(lambda _=False, e=edit, p=picker: self._append_transition(e, p))
@@ -779,11 +1134,10 @@ class WorkflowEditorDialog(QDialog):
             setattr(self, f"_picker_{key}", picker)
         layout.addWidget(trans_group)
 
-        # ---- Params JSON ----
         params_group = QGroupBox("动作扩展参数 (params JSON)")
         pl = QVBoxLayout(params_group)
         self.step_params_edit = QPlainTextEdit()
-        self.step_params_edit.setMaximumHeight(130)
+        self.step_params_edit.setMaximumHeight(125)
         self.step_params_edit.setPlaceholderText('例如: {"key": "enter"} 或插件自定义参数对象')
         btn_apply_params = QPushButton("应用 params 改动")
         btn_apply_params.clicked.connect(self._apply_step_form)
@@ -802,7 +1156,6 @@ class WorkflowEditorDialog(QDialog):
         layout = QVBoxLayout(container)
         layout.setSpacing(10)
 
-        # Metadata + defaults
         meta_group = QGroupBox("任务元数据与默认参数")
         mf = QFormLayout(meta_group)
         self.meta_name = QLineEdit()
@@ -830,7 +1183,6 @@ class WorkflowEditorDialog(QDialog):
         mf.addRow("", btn_apply_meta)
         layout.addWidget(meta_group)
 
-        # Vars table
         vars_group = QGroupBox("复用变量 (vars -> $vars.<key>)")
         vl = QVBoxLayout(vars_group)
         self.vars_table = QTableWidget(0, 2)
@@ -847,7 +1199,6 @@ class WorkflowEditorDialog(QDialog):
         vl.addLayout(vbar)
         layout.addWidget(vars_group)
 
-        # Watchdogs
         wd_group = QGroupBox("全局异常拦截器 (watchdogs)")
         wl = QVBoxLayout(wd_group)
         self.wd_list = QListWidget()
@@ -911,7 +1262,11 @@ class WorkflowEditorDialog(QDialog):
         self._data = copy.deepcopy(loaded)
         self._dirty = False
         self._node_positions.clear()
+        self._collapsed_roots.clear()
+        self._undo_stack.clear()
+        self._redo_stack.clear()
         self._selected_step_id = None
+        self._sync_undo_buttons()
         self._refresh_all(auto_layout=True)
 
     def _on_new(self) -> None:
@@ -922,7 +1277,11 @@ class WorkflowEditorDialog(QDialog):
         self._data = _new_empty_task(name.strip())
         self._dirty = True
         self._node_positions.clear()
+        self._collapsed_roots.clear()
+        self._undo_stack.clear()
+        self._redo_stack.clear()
         self._selected_step_id = "step_1"
+        self._sync_undo_buttons()
         self._refresh_all(auto_layout=True)
 
     def _on_open(self) -> None:
@@ -964,7 +1323,6 @@ class WorkflowEditorDialog(QDialog):
         if self._current_file and self._current_file.exists() and not self._dirty:
             ok, errors, warnings = validate_task(self._current_file)
         else:
-            # Validate in-memory via tools.validate_tasks.validate_task_data if available
             try:
                 from tools.validate_tasks import validate_task_data
 
@@ -978,13 +1336,14 @@ class WorkflowEditorDialog(QDialog):
         lines: list[str] = []
         if ok and not warnings:
             set_badge_style(self.val_badge, "ok")
-            self.val_badge.setText("校验通过")
+            self.val_badge.setText("校验通过 ✓")
             lines.append("[OK] 工作流 JSON 校验通过，无错误与警告。")
         elif ok:
             set_badge_style(self.val_badge, "warn")
-            self.val_badge.setText(f"通过 ({len(warnings)} 警告)")
+            self.val_badge.setText(f"结构正常 · {len(warnings)} 缺图警告")
+            lines.append("[说明] 任务 JSON 结构完全合法；以下警告表示本地尚未放置对应模板 PNG 文件：")
             for w in warnings:
-                lines.append(f"[WARN] {w}")
+                lines.append(f"  [WARN] {w}")
         else:
             set_badge_style(self.val_badge, "error")
             self.val_badge.setText(f"{len(errors)} 错误")
@@ -1001,7 +1360,7 @@ class WorkflowEditorDialog(QDialog):
         self.tabs.setCurrentIndex(2)
 
     # -------------------------------------------------------------------------
-    # Graph Rendering & Auto-Layout
+    # Graph Rendering, Wiring, Collapse & Auto-Layout
     # -------------------------------------------------------------------------
 
     def _compute_auto_layout(self) -> dict[str, QPointF]:
@@ -1031,7 +1390,6 @@ class WorkflowEditorDialog(QDialog):
                         levels[nxt] = levels[cur] + 1
                         q.append(nxt)
 
-        # Place unreachable nodes at the bottom
         max_lvl = max(levels.values(), default=0)
         for sid in steps:
             if sid not in levels:
@@ -1043,8 +1401,8 @@ class WorkflowEditorDialog(QDialog):
             by_level.setdefault(lvl, []).append(sid)
 
         positions: dict[str, QPointF] = {}
-        x_gap = StepNodeItem.WIDTH + 56
-        y_gap = StepNodeItem.HEIGHT + 64
+        x_gap = StepNodeItem.WIDTH + 60
+        y_gap = StepNodeItem.HEIGHT + 66
         for lvl, sids in sorted(by_level.items()):
             total_w = (len(sids) - 1) * x_gap
             for idx, sid in enumerate(sids):
@@ -1054,6 +1412,7 @@ class WorkflowEditorDialog(QDialog):
     def _rebuild_graph(self, auto_layout: bool = False) -> None:
         self.scene.clear()
         self._nodes.clear()
+        self._hidden_by_root.clear()
 
         steps = self._data.get("steps") or {}
         if not isinstance(steps, dict):
@@ -1066,37 +1425,68 @@ class WorkflowEditorDialog(QDialog):
             for sid, pos in auto.items():
                 self._node_positions.setdefault(sid, pos)
 
+        # Compute hidden nodes due to collapsed subgraphs
+        self._collapsed_roots = {r for r in self._collapsed_roots if r in steps}
+        hidden_nodes: set[str] = set()
+        node_to_collapsed_root: dict[str, str] = {}
+        for root_id in self._collapsed_roots:
+            if root_id in hidden_nodes:
+                continue
+            sub = self._compute_downstream_nodes(root_id)
+            self._hidden_by_root[root_id] = sub
+            for h in sub:
+                hidden_nodes.add(h)
+                node_to_collapsed_root[h] = root_id
+
         entries = set(_as_step_list(self._data.get("entry")))
 
         for sid, sdata in steps.items():
-            if not isinstance(sdata, dict):
+            if sid in hidden_nodes or not isinstance(sdata, dict):
                 continue
+            has_kids = bool(self._compute_downstream_nodes(sid))
+            collapsed_cnt = len(self._hidden_by_root.get(sid, set()))
             node = StepNodeItem(
                 step_id=sid,
                 step_data=sdata,
                 is_entry=(sid in entries),
+                has_children=has_kids,
+                collapsed_count=collapsed_cnt,
                 on_moved=self._on_node_moved,
                 on_selected=self._on_node_selected,
+                on_toggle_collapse=self._toggle_collapse_node,
             )
             node.setPos(self._node_positions.get(sid, QPointF(0, 0)))
             self.scene.addItem(node)
             self._nodes[sid] = node
 
-        # Build edges with parallel offset when multiple transitions share endpoints
+        # Build edges (rerouting boundary edges from/to collapsed subgraphs cleanly)
         pair_count: dict[tuple[str, str], int] = {}
+        seen_edges: set[tuple[str, str, str]] = set()
         for sid, sdata in steps.items():
-            if sid not in self._nodes or not isinstance(sdata, dict):
+            if not isinstance(sdata, dict):
                 continue
-            src = self._nodes[sid]
+            vis_src_id = node_to_collapsed_root.get(sid, sid)
+            if vis_src_id not in self._nodes:
+                continue
             for kind in TRANSITION_KEYS:
                 for target_id in _as_step_list(sdata.get(kind)):
-                    if target_id not in self._nodes:
+                    vis_dst_id = node_to_collapsed_root.get(target_id, target_id)
+                    if vis_dst_id not in self._nodes:
                         continue
-                    dst = self._nodes[target_id]
-                    idx = pair_count.get((sid, target_id), 0)
-                    pair_count[(sid, target_id)] = idx + 1
+                    # Skip internal edges inside a collapsed subgraph
+                    if vis_src_id == vis_dst_id and (sid in hidden_nodes or target_id in hidden_nodes):
+                        continue
+                    edge_sig = (vis_src_id, vis_dst_id, kind)
+                    if edge_sig in seen_edges:
+                        continue
+                    seen_edges.add(edge_sig)
+
+                    src = self._nodes[vis_src_id]
+                    dst = self._nodes[vis_dst_id]
+                    idx = pair_count.get((vis_src_id, vis_dst_id), 0)
+                    pair_count[(vis_src_id, vis_dst_id)] = idx + 1
                     offset = (idx - 0.5) if idx > 0 else 0.0
-                    edge = EdgeItem(src, dst, kind, curve_offset=offset)
+                    edge = EdgeItem(src, dst, kind, raw_source_id=sid, raw_target_id=target_id, curve_offset=offset)
                     self.scene.addItem(edge)
                     src.edges.append(edge)
                     if dst is not src:
@@ -1109,10 +1499,62 @@ class WorkflowEditorDialog(QDialog):
             self._selected_step_id = first_id
             self._nodes[first_id].setSelected(True)
 
-        rect = self.scene.itemsBoundingRect().adjusted(-120, -100, 120, 100)
+        rect = self.scene.itemsBoundingRect().adjusted(-140, -120, 140, 120)
         self.scene.setSceneRect(rect)
 
+    def _on_wire_connected(self, src_id: str, dst_id: str, kind: str) -> None:
+        steps = self._data.get("steps") or {}
+        src_step = steps.get(src_id)
+        if not isinstance(src_step, dict) or dst_id not in steps:
+            return
+        targets = _as_step_list(src_step.get(kind))
+        if dst_id in targets:
+            return
+        self._push_undo()
+        targets.append(dst_id)
+        src_step[kind] = targets
+        self._dirty = True
+        self._refresh_all(auto_layout=False)
+
+    def _delete_edge(self, edge: EdgeItem) -> bool:
+        steps = self._data.get("steps") or {}
+        src_step = steps.get(edge.raw_source_id)
+        if not isinstance(src_step, dict):
+            return False
+        targets = _as_step_list(src_step.get(edge.kind))
+        if edge.raw_target_id not in targets:
+            return False
+        targets = [t for t in targets if t != edge.raw_target_id]
+        if targets or edge.kind == "next":
+            src_step[edge.kind] = targets
+        else:
+            src_step.pop(edge.kind, None)
+        return True
+
+    def _on_delete_selected_edges(self) -> None:
+        selected_edges = [it for it in self.scene.selectedItems() if isinstance(it, EdgeItem)]
+        if not selected_edges:
+            return
+        self._push_undo()
+        changed = False
+        for edge in selected_edges:
+            if self._delete_edge(edge):
+                changed = True
+        if changed:
+            self._dirty = True
+            self._refresh_all(auto_layout=False)
+
+    def _on_edge_context_menu(self, edge: EdgeItem, global_pos: QPointF) -> None:
+        menu = QMenu(self)
+        act_del = menu.addAction(f"删除连线 ({edge.raw_source_id} --[{edge.kind}]--> {edge.raw_target_id})")
+        if menu.exec(global_pos.toPoint()) == act_del:
+            self._push_undo()
+            if self._delete_edge(edge):
+                self._dirty = True
+                self._refresh_all(auto_layout=False)
+
     def _on_auto_layout(self) -> None:
+        self._push_undo()
         self._rebuild_graph(auto_layout=True)
         self._fit_view()
 
@@ -1135,11 +1577,17 @@ class WorkflowEditorDialog(QDialog):
             self._nodes[step_id].setSelected(True)
         menu = QMenu(self)
         act_entry = menu.addAction("设为入口步骤 (entry)")
+        is_collapsed = step_id in self._collapsed_roots
+        act_collapse = menu.addAction("展开下游子图" if is_collapsed else "折叠下游子图")
+        act_collapse.setEnabled(is_collapsed or bool(self._compute_downstream_nodes(step_id)))
+        menu.addSeparator()
         act_dup = menu.addAction("复制此步骤")
         act_del = menu.addAction("删除此步骤")
         chosen = menu.exec(global_pos.toPoint())
         if chosen == act_entry:
             self._on_set_selected_as_entry()
+        elif chosen == act_collapse:
+            self._toggle_collapse_node(step_id)
         elif chosen == act_dup:
             self._on_duplicate_step()
         elif chosen == act_del:
@@ -1161,6 +1609,7 @@ class WorkflowEditorDialog(QDialog):
         if sid in steps:
             QMessageBox.warning(self, "重复 ID", f"步骤 '{sid}' 已存在。")
             return
+        self._push_undo()
         steps[sid] = {
             "description": "新步骤",
             "action": "click",
@@ -1168,7 +1617,6 @@ class WorkflowEditorDialog(QDialog):
             "afterDelayMs": 500,
             "next": [],
         }
-        # Auto-link from currently selected step if it has empty next
         if self._selected_step_id and self._selected_step_id in steps:
             cur = steps[self._selected_step_id]
             if isinstance(cur, dict) and not _as_step_list(cur.get("next")):
@@ -1181,6 +1629,7 @@ class WorkflowEditorDialog(QDialog):
         steps = self._data.get("steps") or {}
         if not self._selected_step_id or self._selected_step_id not in steps:
             return
+        self._push_undo()
         base = self._selected_step_id
         idx = 2
         while f"{base}_copy{idx}" in steps:
@@ -1189,7 +1638,7 @@ class WorkflowEditorDialog(QDialog):
         steps[new_id] = copy.deepcopy(steps[base])
         if base in self._node_positions:
             p = self._node_positions[base]
-            self._node_positions[new_id] = QPointF(p.x() + 260, p.y() + 40)
+            self._node_positions[new_id] = QPointF(p.x() + 270, p.y() + 40)
         self._selected_step_id = new_id
         self._dirty = True
         self._refresh_all(auto_layout=False)
@@ -1201,10 +1650,11 @@ class WorkflowEditorDialog(QDialog):
         if len(steps) <= 1:
             QMessageBox.warning(self, "无法删除", "至少需要保留一个步骤。")
             return
+        self._push_undo()
         sid = self._selected_step_id
         del steps[sid]
         self._node_positions.pop(sid, None)
-        # Clean dangling references
+        self._collapsed_roots.discard(sid)
         for sdata in steps.values():
             if not isinstance(sdata, dict):
                 continue
@@ -1228,13 +1678,12 @@ class WorkflowEditorDialog(QDialog):
             self.step_id_edit.setText(old_id)
             return
 
-        # Rebuild dict preserving key order
+        self._push_undo()
         rebuilt: dict[str, Any] = {}
         for k, v in steps.items():
             rebuilt[new_id if k == old_id else k] = v
         self._data["steps"] = rebuilt
 
-        # Update entry and all transitions
         if self._data.get("entry") == old_id:
             self._data["entry"] = new_id
         elif isinstance(self._data.get("entry"), list):
@@ -1251,6 +1700,9 @@ class WorkflowEditorDialog(QDialog):
 
         if old_id in self._node_positions:
             self._node_positions[new_id] = self._node_positions.pop(old_id)
+        if old_id in self._collapsed_roots:
+            self._collapsed_roots.remove(old_id)
+            self._collapsed_roots.add(new_id)
         self._selected_step_id = new_id
         self._dirty = True
         self._refresh_all(auto_layout=False)
@@ -1258,6 +1710,7 @@ class WorkflowEditorDialog(QDialog):
     def _on_set_selected_as_entry(self) -> None:
         if not self._selected_step_id:
             return
+        self._push_undo()
         self._data["entry"] = self._selected_step_id
         self._dirty = True
         self._refresh_all(auto_layout=False)
@@ -1275,6 +1728,7 @@ class WorkflowEditorDialog(QDialog):
             self._populate_step_form(self._selected_step_id)
         self._sync_source_view()
         self._run_validation()
+        self._sync_undo_buttons()
 
     def _refresh_step_pickers(self) -> None:
         step_ids = list((self._data.get("steps") or {}).keys())
@@ -1317,7 +1771,6 @@ class WorkflowEditorDialog(QDialog):
             self.step_enabled_chk.setChecked(bool(step.get("enabled", True)))
             self.step_action_combo.setCurrentText(str(step.get("action", "noop")))
 
-            # Recognizer
             rec = step.get("recognizer")
             self.rec_invert.setChecked(False)
             self.roi_use.setChecked(False)
@@ -1365,7 +1818,6 @@ class WorkflowEditorDialog(QDialog):
 
             self._update_rec_field_visibility()
 
-            # Timing / offset / repeat / retries
             self.sp_timeout.setValue(int(step["timeoutMs"]) if "timeoutMs" in step else -1)
             self.sp_interval.setValue(int(step["intervalMs"]) if "intervalMs" in step else -1)
             self.sp_retries.setValue(int(step.get("retries", 0)))
@@ -1430,27 +1882,29 @@ class WorkflowEditorDialog(QDialog):
         if not isinstance(step, dict):
             return
 
+        before_step = copy.deepcopy(step)
+        updated = copy.deepcopy(step)
+
         desc = self.step_desc_edit.text().strip()
         if desc:
-            step["description"] = desc
+            updated["description"] = desc
         else:
-            step.pop("description", None)
+            updated.pop("description", None)
 
         if self.step_enabled_chk.isChecked():
-            step.pop("enabled", None)
+            updated.pop("enabled", None)
         else:
-            step["enabled"] = False
+            updated["enabled"] = False
 
-        step["action"] = self.step_action_combo.currentText().strip() or "noop"
+        updated["action"] = self.step_action_combo.currentText().strip() or "noop"
 
-        # Recognizer
         rtype = self.rec_type_combo.currentText()
         if rtype == "(无)":
-            step.pop("recognizer", None)
+            updated.pop("recognizer", None)
         elif rtype == "$vars 引用":
             ref = self.rec_var_ref.currentText().strip()
             if ref:
-                step["recognizer"] = ref
+                updated["recognizer"] = ref
         elif rtype in ("color", "pixel", "composite") or rtype not in BUILTIN_RECOGNIZERS:
             raw = self.rec_extra_json.toPlainText().strip()
             if raw:
@@ -1458,14 +1912,13 @@ class WorkflowEditorDialog(QDialog):
                     parsed = json.loads(raw)
                     if isinstance(parsed, dict):
                         parsed.setdefault("type", rtype)
-                        step["recognizer"] = parsed
+                        updated["recognizer"] = parsed
                 except Exception:
                     pass
             else:
-                step["recognizer"] = {"type": rtype}
+                updated["recognizer"] = {"type": rtype}
         else:
-            # Preserve existing recognizer string ROI ($vars.*) if user did not toggle manual ROI
-            old_rec = step.get("recognizer") if isinstance(step.get("recognizer"), dict) else {}
+            old_rec = updated.get("recognizer") if isinstance(updated.get("recognizer"), dict) else {}
             rec: dict[str, Any] = {"type": rtype}
             if rtype in ("template", "multi_template"):
                 rec["template"] = self.rec_template_edit.text().strip()
@@ -1509,58 +1962,60 @@ class WorkflowEditorDialog(QDialog):
             elif isinstance(old_rec.get("roi"), str):
                 rec["roi"] = old_rec["roi"]
 
-            step["recognizer"] = rec
+            updated["recognizer"] = rec
 
-        # Timing / retries / offset / repeat
         if self.sp_timeout.value() >= 0:
-            step["timeoutMs"] = self.sp_timeout.value()
+            updated["timeoutMs"] = self.sp_timeout.value()
         else:
-            step.pop("timeoutMs", None)
+            updated.pop("timeoutMs", None)
         if self.sp_interval.value() >= 0:
-            step["intervalMs"] = self.sp_interval.value()
+            updated["intervalMs"] = self.sp_interval.value()
         else:
-            step.pop("intervalMs", None)
+            updated.pop("intervalMs", None)
         if self.sp_retries.value() > 0:
-            step["retries"] = self.sp_retries.value()
+            updated["retries"] = self.sp_retries.value()
         else:
-            step.pop("retries", None)
+            updated.pop("retries", None)
         if self.sp_before.value() > 0:
-            step["beforeDelayMs"] = self.sp_before.value()
+            updated["beforeDelayMs"] = self.sp_before.value()
         else:
-            step.pop("beforeDelayMs", None)
+            updated.pop("beforeDelayMs", None)
         if self.sp_after.value() > 0:
-            step["afterDelayMs"] = self.sp_after.value()
+            updated["afterDelayMs"] = self.sp_after.value()
         else:
-            step.pop("afterDelayMs", None)
+            updated.pop("afterDelayMs", None)
         if self.sp_repeat.value() > 1:
-            step["repeat"] = self.sp_repeat.value()
+            updated["repeat"] = self.sp_repeat.value()
         else:
-            step.pop("repeat", None)
+            updated.pop("repeat", None)
         if self.sp_off_x.value() != 0 or self.sp_off_y.value() != 0:
-            step["offset"] = [self.sp_off_x.value(), self.sp_off_y.value()]
+            updated["offset"] = [self.sp_off_x.value(), self.sp_off_y.value()]
         else:
-            step.pop("offset", None)
+            updated.pop("offset", None)
 
-        # Transitions
         for key, edit in self.trans_edits.items():
             targets = _parse_csv_steps(edit.text())
             if targets or key == "next":
-                step[key] = targets
+                updated[key] = targets
             else:
-                step.pop(key, None)
+                updated.pop(key, None)
 
-        # Params JSON
         raw_params = self.step_params_edit.toPlainText().strip()
         if raw_params:
             try:
                 parsed_params = json.loads(raw_params)
                 if isinstance(parsed_params, dict):
-                    step["params"] = parsed_params
+                    updated["params"] = parsed_params
             except Exception:
                 pass
         else:
-            step.pop("params", None)
+            updated.pop("params", None)
 
+        if updated == before_step:
+            return
+
+        self._push_undo()
+        steps[self._selected_step_id] = updated
         self._dirty = True
         self._update_title_bar()
         self._rebuild_graph(auto_layout=False)
@@ -1622,7 +2077,6 @@ class WorkflowEditorDialog(QDialog):
         self.def_base_w.setValue(int(defs.get("baseWidth", 1280)))
         self.def_wd_steps.setValue(int(defs.get("watchdogIntervalSteps", 5)))
 
-        # Vars
         vars_dict = self._data.get("vars") if isinstance(self._data.get("vars"), dict) else {}
         self.vars_table.setRowCount(0)
         for k, v in vars_dict.items():
@@ -1631,7 +2085,6 @@ class WorkflowEditorDialog(QDialog):
             self.vars_table.setItem(row, 0, QTableWidgetItem(str(k)))
             self.vars_table.setItem(row, 1, QTableWidgetItem(json.dumps(v, ensure_ascii=False)))
 
-        # Watchdogs
         self.wd_list.blockSignals(True)
         self.wd_list.clear()
         wds = self._data.get("watchdogs") if isinstance(self._data.get("watchdogs"), list) else []
@@ -1649,6 +2102,7 @@ class WorkflowEditorDialog(QDialog):
             self.wd_json_edit.setPlainText("")
 
     def _apply_global_form(self) -> None:
+        self._push_undo()
         self._data["name"] = self.meta_name.text().strip() or "UnnamedTask"
         self._data["description"] = self.meta_desc.text().strip()
         entry_txt = self.meta_entry.currentText().strip()
@@ -1689,6 +2143,7 @@ class WorkflowEditorDialog(QDialog):
             except Exception as exc:
                 QMessageBox.warning(self, "变量 JSON 无效", f"变量 '{key}' 解析失败: {exc}")
                 return
+        self._push_undo()
         self._data["vars"] = new_vars
         self._dirty = True
         self._refresh_all(auto_layout=False)
@@ -1699,6 +2154,7 @@ class WorkflowEditorDialog(QDialog):
             self.wd_json_edit.setPlainText(json.dumps(wds[row], ensure_ascii=False, indent=2))
 
     def _on_add_watchdog(self) -> None:
+        self._push_undo()
         wds = self._data.setdefault("watchdogs", [])
         wds.append(
             {
@@ -1725,6 +2181,7 @@ class WorkflowEditorDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, "Watchdog JSON 无效", str(exc))
             return
+        self._push_undo()
         wds[row] = parsed
         self._dirty = True
         self._refresh_all(auto_layout=False)
@@ -1733,6 +2190,7 @@ class WorkflowEditorDialog(QDialog):
         row = self.wd_list.currentRow()
         wds = self._data.get("watchdogs") if isinstance(self._data.get("watchdogs"), list) else []
         if 0 <= row < len(wds):
+            self._push_undo()
             wds.pop(row)
             self._dirty = True
             self._refresh_all(auto_layout=False)
@@ -1752,6 +2210,7 @@ class WorkflowEditorDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, "JSON 解析失败", str(exc))
             return
+        self._push_undo()
         self._data = parsed
         self._dirty = True
         self._refresh_all(auto_layout=True)

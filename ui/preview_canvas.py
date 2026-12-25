@@ -267,14 +267,14 @@ class PreviewCanvas(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
-        # Canvas backdrop
+        # Apple-style dark viewport backdrop
         bg_rect = self.rect().adjusted(0, 0, -1, -1)
-        painter.fillRect(self.rect(), QColor("#0b1120"))
-        painter.setPen(QPen(QColor("#334155"), 1))
-        painter.drawRoundedRect(bg_rect, 6, 6)
+        painter.setBrush(QBrush(QColor("#141416")))
+        painter.setPen(QPen(QColor("#2F2F34"), 1))
+        painter.drawRoundedRect(bg_rect, 10, 10)
 
         if self._pixmap is None or self._image is None or self._image.isNull():
-            painter.setPen(QColor("#94a3b8"))
+            painter.setPen(QColor("#8E8E93"))
             painter.drawText(self.rect(), Qt.AlignCenter, self._placeholder)
             return
 
