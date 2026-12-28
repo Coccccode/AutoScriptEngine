@@ -1,6 +1,7 @@
 """Build and smoke-test a runtime archive from a fixed public file list."""
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_FILES = (
     "LICENSE.txt", "README.md", "requirements.txt", "task_ui.py",
-    "docs/WORKFLOW_GUIDE.md", "docs/ARCHITECTURE.md", "docs/RELEASE.md",
+    "docs/WORKFLOW_GUIDE.md", "docs/ARCHITECTURE.md", "docs/RELEASE.md", "docs/RELEASE_NOTES.md",
     "schemas/config.schema.json", "schemas/task.schema.json",
     "tasks/self_check.json", "tasks/start.json", "tasks/JieJieKa.json",
     "tools/validate_tasks.py", "tools/ocr_server.py",
@@ -48,12 +49,61 @@ def stage(destination: Path, build: Path):
     return exe
 
 
-def smoke_test(directory: Path, exe: str):
+def bundle_desktop(destination: Path, work: Path):
+    # Keep the C++ extension next to the launcher, so the CLI and Python API
+    # share the same OpenCV installation and the same runtime files.
+    if os.name == "nt":
+        dll_dir = Path(os.environ["OPENCV_BIN_DIR"])
+        dlls = [p for p in dll_dir.glob("opencv_world*.dll") if not p.stem.endswith("d")]
+        if len(dlls) != 1:
+            raise ValueError("Expected one release opencv_world DLL")
+        shutil.copy2(dlls[0], destination)
+        for filename in ("LICENSE", "LICENSE.txt"):
+            license_file = dll_dir.parents[3] / filename
+            if license_file.is_file():
+                shutil.copy2(license_file, destination / "OpenCV-LICENSE.txt")
+                break
+    subprocess.run([
+        sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
+        "--windowed", "--noupx", "--name", "AutoScriptEngine",
+        "--distpath", str(work / "app"), "--workpath", str(work / "build"),
+        "--specpath", str(work), "--exclude-module", "autoscript_engine",
+        "--exclude-module", "tools.ocr_server", "--hidden-import", "tools.validate_tasks",
+        "--copy-metadata", "PySide6_Essentials", "--copy-metadata", "shiboken6",
+        str(destination / "task_ui.py"),
+    ], cwd=destination, check=True)
+    shutil.copytree(work / "app" / "AutoScriptEngine", destination, dirs_exist_ok=True)
+    licenses = destination / "licenses"
+    licenses.mkdir()
+    for name in ("GPL-3", "LGPL-3"):
+        shutil.copy2(ROOT / "licenses" / name, licenses)
+    for parent in (Path(sys.base_prefix), Path(os.__file__).parent):
+        python_license = parent / "LICENSE.txt"
+        if python_license.is_file():
+            shutil.copy2(python_license, licenses / "Python.txt")
+            break
+    qt_version = importlib.metadata.version("PySide6_Essentials")
+    (licenses / "README.txt").write_text(
+        f"Qt for Python (PySide6, Shiboken6) and Qt {qt_version}, The Qt Company Ltd. "
+        "and contributors. Distributed as unmodified shared libraries under LGPL v3.\n"
+        "Sources: https://download.qt.io/archive/qt/ and https://download.qt.io/official_releases/QtForPython/\n"
+        "The libraries in _internal can be replaced with ABI-compatible builds.\n"
+        "Python: https://www.python.org/downloads/\n"
+        "OpenCV: https://opencv.org/releases/\n", encoding="utf-8")
+    return "AutoScriptEngine.exe" if os.name == "nt" else "AutoScriptEngine"
+
+
+def smoke_test(directory: Path, exe: str, desktop: str | None):
     env = os.environ.copy()
     for key in ("ASE_CONFIG_DIR", "DISPLAY", "WAYLAND_DISPLAY", "PYTHONPATH"):
         env.pop(key, None)
     env["QT_QPA_PLATFORM"] = "offscreen"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if desktop:
+        env.pop("OPENCV_BIN_DIR", None)
+        env.pop("ASE_DLL_DIRS", None)
+        subprocess.run([str(directory / desktop), "--self-check"], cwd=directory.parent,
+                       env=env, check=True, timeout=90)
     for command in (
         [str(directory / exe), "--task", "self_check"],
         [sys.executable, "-c", """
@@ -75,23 +125,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, default=ROOT / "build")
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
+    parser.add_argument("--desktop", action="store_true", help="Include a native GUI launcher, Python and Qt")
     args = parser.parse_args()
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     version = re.search(r"project\(AutoScriptEngine VERSION ([0-9.]+)", cmake)[1]
     name = f"AutoScriptEngine-{version}-{sysconfig.get_platform()}-cp{sys.version_info.major}{sys.version_info.minor}"
+    if args.desktop:
+        name = f"AutoScriptEngine-{version}-{sysconfig.get_platform()}-desktop"
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         folder = Path(tmp)
         exe = stage(folder / name, args.build.resolve())
+        desktop = bundle_desktop(folder / name, folder) if args.desktop else None
         fmt = "zip" if platform.system() == "Windows" else "gztar"
         archive = Path(shutil.make_archive(str(folder / name), fmt, root_dir=folder, base_dir=name))
         extracted = folder / "verify"
         shutil.unpack_archive(archive, extracted)
-        smoke_test(extracted / name, exe)
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        smoke_test(extracted / name, exe, desktop)
+        sha = hashlib.sha256()
+        with archive.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                sha.update(chunk)
+        digest = sha.hexdigest()
         checksum = folder / (archive.name + ".sha256")
-        checksum.write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+        checksum.write_bytes(f"{digest}  {archive.name}\n".encode("ascii"))
         archive.replace(output / archive.name)
         checksum.replace(output / checksum.name)
         print(output / archive.name, digest)

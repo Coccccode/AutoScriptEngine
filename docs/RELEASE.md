@@ -1,6 +1,12 @@
 # 运行包、配置与发布
 
-## 在新机器上运行
+## 桌面版
+
+GitHub Release 的 desktop 包包含图形界面、Python 和 Qt。请完整解压到可写目录并保留 _internal 文件夹。Windows 双击 AutoScriptEngine.exe，Linux 运行 ./AutoScriptEngine。平台依赖见 [发布说明](RELEASE_NOTES.md)。使用 `--self-check` 可验证编辑器、原生模块和插件加载。
+
+OCR 和 ADB 是可选外部组件。需要本地 RapidOCR 时，在解压目录用系统 Python 创建 .venv，激活后安装 rapidocr-onnxruntime，并在实例设置中启用 OCR 自动启动。
+
+## 使用独立 Python 运行开发版
 
 文件名中的 `cp310` 对应 CPython 3.10，`cp311` 对应 CPython 3.11。选择相同 CPU 架构、操作系统及 Python 小版本的包。在解压目录中执行命令，任务和资源相对该目录解析。
 
@@ -25,7 +31,10 @@ Linux 需要与构建环境匹配的系统 OpenCV、X11 和 XTest 动态库。Ub
 ctest --test-dir build -C Release --output-on-failure
 python -m unittest discover -s tests -p "test_*.py" -v
 python tools/validate_tasks.py
-python tools/package_release.py
+python -m pip install 'pyinstaller>=6.11,<7'
+python tools/package_release.py --desktop
 ```
 
 脚本支持 `--build` 和 `--output`。脚本按明确的文件清单打包，再解压到临时目录，执行 CLI 和 Python 自检，检查插件注册与调试接口。通过后写入 dist 目录，同时生成 SHA-256 文件。Linux 生成 tar.gz，Windows 生成 zip。GitHub Actions 的 CI 流程也可手动运行，两个平台各自上传归档和校验文件。手动运行时勾选 draft_release，两个平台构建和校验通过后会按 CMake 版本号创建 GitHub Release 草稿，并附加归档和校验文件。默认只上传构建产物。
+
+省略 `--desktop` 时只生成使用外部 Python 的开发版。推送与 CMake 版本号匹配的 v 标签后，CI 会在两个系统的构建、解压自检和校验全部通过后发布对应版本。普通分支推送不发布 Release。

@@ -13,7 +13,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent.parent)
 LEGACY_CONFIG_DIR = ROOT / "configs"
 CONFIG_DIR = Path(os.environ.get("ASE_CONFIG_DIR") or LEGACY_CONFIG_DIR / "local").resolve()
 TASKS_DIR = ROOT / "tasks"
