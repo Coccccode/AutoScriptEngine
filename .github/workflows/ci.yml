@@ -101,6 +101,8 @@ jobs:
   windows:
     name: Windows (MSVC + WGC/GDI + Python)
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -123,19 +125,20 @@ jobs:
           if (-not $cfg) {
             throw "OpenCVConfig.cmake not found under C:\tools\opencv"
           }
-          "OpenCV_DIR=$($cfg.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          $dll = Get-ChildItem -Path "C:\tools\opencv\build\x64" -Filter "opencv_world*.dll" -Recurse | Select-Object -First 1
-          if ($dll) {
-            $dll.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append
-            "OPENCV_BIN_DIR=$($dll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          }
-          Write-Host "OpenCV_DIR=$($cfg.DirectoryName)"
-          if ($dll) { Write-Host "OPENCV_BIN_DIR=$($dll.DirectoryName)" }
+          $dll = Get-ChildItem -Path "C:\tools\opencv\build\x64" -Filter "opencv_world*.dll" -Recurse |
+            Where-Object { $_.Name -match '^opencv_world[0-9]+\.dll$' } | Select-Object -First 1
+          if (-not $dll) { throw "Missing OpenCV x64 runtime" }
+          # Use the architecture-specific package to avoid hard-coded MSVC version detection.
+          $lib = Join-Path $dll.Directory.Parent.FullName "lib"
+          if (-not (Test-Path "$lib\OpenCVConfig.cmake")) { $lib = $cfg.DirectoryName }
+          "OpenCV_DIR=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $dll.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append
+          "OPENCV_BIN_DIR=$($dll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Configure CMake (MSVC x64)
         shell: pwsh
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -S . -B build -A x64 `
             -DOpenCV_DIR="$env:OpenCV_DIR" `
             -DASE_BUILD_CLI=ON `
             -DASE_BUILD_PYTHON=ON `
@@ -164,7 +167,7 @@ jobs:
           from pathlib import Path
           bin_dir = os.environ.get('OPENCV_BIN_DIR', '')
           if bin_dir and Path(bin_dir).exists():
-              os.add_dll_directory(bin_dir)
+              dll_dir = os.add_dll_directory(bin_dir)
           for p in (Path.cwd(), Path.cwd() / 'Release'):
               if p.exists():
                   sys.path.insert(0, str(p))
