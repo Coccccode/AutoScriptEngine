@@ -4,6 +4,7 @@
   "title": "AutoScriptEngine Instance Configuration",
   "description": "Per-instance device, capture, input, OCR, runtime, playlist, and schedule configuration (configs/*.json).",
   "type": "object",
+  "anyOf": [{ "required": ["controlMode"] }, { "required": ["controlType"] }],
   "additionalProperties": true,
   "properties": {
     "$schema": {
@@ -131,6 +132,7 @@
           "default": "127.0.0.1",
           "description": "OCR service hostname or IP address."
         },
+        "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 120000, "default": 10000 },
         "port": {
           "type": "integer",
           "minimum": 1,

@@ -1,0 +1,15 @@
+{
+  "$schema": "../schemas/task.schema.json",
+  "schemaVersion": 2,
+  "name": "SelfCheck",
+  "description": "本地流程自检。只验证变量、分支和任务结束状态，不发送输入。",
+  "entry": "prepare",
+  "maxIterations": 3,
+  "vars": {"expected": "ready"},
+  "steps": {
+    "prepare": {"action": "setVar", "params": {"key": "status", "value": "$vars.expected"}, "next": ["check"]},
+    "check": {"action": "branch", "var": "status", "equals": "ready", "onTrue": ["done"], "onFalse": ["failed"]},
+    "done": {"action": "log", "message": "Self-check passed", "next": []},
+    "failed": {"action": "stop", "success": false, "message": "Unexpected state"}
+  }
+}

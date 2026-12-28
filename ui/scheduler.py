@@ -134,8 +134,10 @@ class TaskPlaylistRunner(QObject):
         if callable(job.before_start_task):
             try:
                 job.before_start_task(task_name)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._jobs.pop(instance_name, None)
+                self.finished.emit(instance_name, False, f"队列准备失败: {exc}")
+                return
 
         self.task_advanced.emit(
             instance_name,
@@ -182,7 +184,12 @@ class TaskPlaylistRunner(QObject):
                 self.finished.emit(instance_name, True, msg)
                 return True
 
-        QTimer.singleShot(250, lambda n=instance_name: self._launch_current(n))
+        def advance() -> None:
+            # Follow renames, but never advance a new job reusing the same name.
+            if self._jobs.get(job.instance_name) is job and not job.stopped:
+                self._launch_current(job.instance_name)
+
+        QTimer.singleShot(250, advance)
         return True
 
     def stop(self, instance_name: str) -> None:

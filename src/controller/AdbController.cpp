@@ -263,8 +263,7 @@ std::string AdbController::runTextCommand(const std::string& args) const
 	FILE* pipe = openPipe(cmd.c_str(), kReadTextMode);
 	if (!pipe)
 	{
-		Logger::error("adb", "Failed to spawn ADB command: " + cmd);
-		return {};
+		throw std::runtime_error("Failed to spawn ADB command");
 	}
 
 	std::array<char, 4096> buf{};
@@ -277,7 +276,7 @@ std::string AdbController::runTextCommand(const std::string& args) const
 	const int rc = closePipe(pipe);
 	if (rc != 0)
 	{
-		Logger::warn("adb", "ADB command exited with code " + std::to_string(rc) + ": " + output);
+		throw std::runtime_error("ADB command failed: " + output);
 	}
 	return output;
 }
@@ -601,8 +600,15 @@ bool AdbController::sendShellCommand(const std::string& shellCmd)
 
 bool AdbController::isConnected() const
 {
-	const std::string out = runTextCommand("get-state");
-	return out.find("device") != std::string::npos;
+	try
+	{
+		std::istringstream output(runTextCommand("get-state"));
+		std::string line;
+		while (std::getline(output, line))
+			if (toLowerTrim(line) == "device") return true;
+	}
+	catch (const std::exception& ex) { Logger::warn("adb", ex.what()); }
+	return false;
 }
 
 cv::Mat AdbController::captureScreen()
@@ -683,11 +689,15 @@ void AdbController::drag(int x1, int y1, int x2, int y2, int durationMs)
 
 void AdbController::keyPress(const std::string& key)
 {
+	if (toLowerTrim(key) == "ctrl+a")
+	{
+		runTextCommand("shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_A");
+		return;
+	}
 	const std::string code = resolveAndroidKeycode(key);
 	if (code.empty())
 	{
-		Logger::warn("adb", "Unknown or unsupported Android key name: '" + key + "'");
-		return;
+		throw std::invalid_argument("Unsupported ADB key: " + key);
 	}
 	sendShellCommand("input keyevent " + code);
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_humanize ? Random::rangeInt(40, 110) : 40));

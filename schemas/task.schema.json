@@ -32,7 +32,7 @@
     "maxIterations": {
       "type": "integer",
       "minimum": 1,
-      "default": 5000,
+      "default": 2000,
       "description": "Safety upper bound on total state-machine iterations before aborting."
     },
     "defaults": {
@@ -62,15 +62,21 @@
           "default": 1280,
           "description": "Reference capture width for automatic template scaling (0 disables scaling)."
         },
+        "retryDelayMs": { "type": "integer", "minimum": 0, "default": 0 },
+        "retryBackoff": { "type": "number", "minimum": 1, "default": 1 },
+        "maxRetryDelayMs": { "type": "integer", "minimum": 0, "default": 60000 },
+        "retries": { "type": "integer", "minimum": 0, "maximum": 1000 },
         "watchdogIntervalSteps": {
           "type": "integer",
-          "minimum": 1,
-          "default": 1,
+          "minimum": 0,
+          "default": 5,
           "description": "Evaluate enabled global watchdogs every N executed steps."
         }
       },
       "additionalProperties": true
     },
+    "breakpoints": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+    "watchdogIntervalSteps": { "type": "integer", "minimum": 0 },
     "vars": {
       "type": "object",
       "description": "Reusable named values (ROIs, scroll configs, candidate lists, recognizers, constants) referenced via \"$vars.<key>\".",
@@ -572,6 +578,7 @@
           "default": 500,
           "description": "Delay in milliseconds after executing the watchdog action."
         },
+        "maxTriggers": { "type": "integer", "minimum": 0, "default": 0 },
         "cooldownMs": {
           "type": "integer",
           "minimum": 0,
@@ -648,8 +655,12 @@
           "minimum": 0,
           "description": "Hold or swipe duration in milliseconds (`longClick`, `swipe`, `drag`)."
         },
+        "retryDelayMs": { "type": "integer", "minimum": 0, "default": 0 },
+        "retryBackoff": { "type": "number", "minimum": 1, "default": 1 },
+        "maxRetryDelayMs": { "type": "integer", "minimum": 0, "default": 60000 },
         "retries": {
           "type": "integer",
+          "maximum": 1000,
           "minimum": 0,
           "default": 0,
           "description": "Number of retry attempts before following `onFailure` / `onTimeout`."

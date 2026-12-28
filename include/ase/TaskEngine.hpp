@@ -70,14 +70,17 @@ private:
 		nlohmann::json spec;
 		int cooldownMs = 2000;
 		int priority = 0;
-		bool hasTriggered = false;
+		int triggers = 0;
+		int maxTriggers = 0;
 		std::chrono::steady_clock::time_point lastTriggered{};
 	};
 
-	bool runWatchdogs(
+	enum class WatchdogOutcome { NoneMatched, Recovered, Redirect, Stop };
+	WatchdogOutcome runWatchdogs(
 		const std::string& taskName,
 		const std::string& currentStepId,
-		std::vector<ActiveWatchdog>& watchdogs);
+		std::vector<ActiveWatchdog>& watchdogs,
+		std::vector<std::string>& redirect);
 
 	static constexpr int kMaxNestingDepth = 16;
 	static constexpr int kDefaultMaxIterations = 2000;

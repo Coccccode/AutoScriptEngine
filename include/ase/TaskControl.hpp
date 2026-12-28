@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <vector>
+#include <cstdint>
 
 namespace ase
 {
@@ -13,6 +15,10 @@ public:
 	static void resetStop(const std::string& instanceKey = "default");
 	static bool shouldStop(const std::string& instanceKey = "default");
 
+	static std::uint64_t pauseEpoch(const std::string& instanceKey);
+	static void configureDebug(const std::string& key, const std::vector<std::string>& breakpoints, bool pauseOnEntry);
+	static bool checkpoint(const std::string& key, const std::string& stepId, int depth);
+	static bool stepOnce(const std::string& key);
 	static void pause(const std::string& instanceKey = "default");
 	static void resume(const std::string& instanceKey = "default");
 	static bool isPaused(const std::string& instanceKey = "default");

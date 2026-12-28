@@ -244,14 +244,16 @@ bool WaylandController::ensureYdotoolAvailable() const
 	return false;
 }
 
-bool WaylandController::runYdotool(const std::vector<std::string>& args) const
+void WaylandController::runYdotool(const std::vector<std::string>& args) const
 {
-	if (!ensureYdotoolAvailable()) return false;
+	if (!ensureYdotoolAvailable()) throw std::runtime_error("ydotool unavailable");
+	if (!m_config.windowTitle.empty() || m_config.windowHandle || !m_config.targetWindowClass.empty())
+		throw std::runtime_error("Wayland global input cannot target a specific window");
 	std::vector<std::string> cmd;
 	cmd.reserve(args.size() + 1);
 	cmd.push_back("ydotool");
 	cmd.insert(cmd.end(), args.begin(), args.end());
-	return runProcess(cmd);
+	if (!runProcess(cmd)) throw std::runtime_error("ydotool command failed");
 }
 
 cv::Mat WaylandController::captureScreen()
@@ -315,7 +317,6 @@ cv::Mat WaylandController::captureScreen()
 
 void WaylandController::click(int x, int y)
 {
-	if (!ensureYdotoolAvailable()) return;
 	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 
@@ -333,7 +334,6 @@ void WaylandController::doubleClick(int x, int y)
 
 void WaylandController::longClick(int x, int y, int durationMs)
 {
-	if (!ensureYdotoolAvailable()) return;
 	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
 	const int dur = std::max(100, durationMs + (m_config.humanizeInput ? Random::rangeInt(-80, 80) : 0));
@@ -347,7 +347,6 @@ void WaylandController::longClick(int x, int y, int durationMs)
 
 void WaylandController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 {
-	if (!ensureYdotoolAvailable()) return;
 
 	constexpr int steps = 16;
 	std::vector<cv::Point> path;
@@ -370,10 +369,18 @@ void WaylandController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 	const int stepDelay = std::max(8, durationMs / steps);
 	runYdotool({ "mousemove", "--absolute", "-x", std::to_string(path.front().x), "-y", std::to_string(path.front().y) });
 	runYdotool({ "click", "0x40" });
-	for (std::size_t i = 1; i < path.size(); ++i)
+	try
 	{
-		std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
-		runYdotool({ "mousemove", "--absolute", "-x", std::to_string(path[i].x), "-y", std::to_string(path[i].y) });
+		for (std::size_t i = 1; i < path.size(); ++i)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
+			runYdotool({ "mousemove", "--absolute", "-x", std::to_string(path[i].x), "-y", std::to_string(path[i].y) });
+		}
+	}
+	catch (...)
+	{
+		runYdotool({ "click", "0x80" });
+		throw;
 	}
 	runYdotool({ "click", "0x80" });
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
@@ -386,12 +393,15 @@ void WaylandController::drag(int x1, int y1, int x2, int y2, int durationMs)
 
 void WaylandController::keyPress(const std::string& key)
 {
-	if (!ensureYdotoolAvailable()) return;
+	if (toLowerTrim(key) == "ctrl+a")
+	{
+		runYdotool({ "key", "29:1", "30:1", "30:0", "29:0" });
+		return;
+	}
 	const int code = resolveEvdevKeycode(key);
 	if (code < 0)
 	{
-		Logger::warn("wayland", "Unsupported Wayland key name: '" + key + "'");
-		return;
+		throw std::invalid_argument("Unsupported Wayland key: " + key);
 	}
 	const std::string codeStr = std::to_string(code);
 	runYdotool({ "key", codeStr + ":1", codeStr + ":0" });
@@ -400,7 +410,7 @@ void WaylandController::keyPress(const std::string& key)
 
 void WaylandController::inputText(const std::string& text)
 {
-	if (text.empty() || !ensureYdotoolAvailable()) return;
+	if (text.empty()) return;
 	runYdotool({ "type", "--", text });
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(40, 110) : 40));
 }

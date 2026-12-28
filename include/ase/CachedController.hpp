@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "ase/IController.hpp"
@@ -31,6 +32,10 @@ public:
 	const std::string& cacheKey() const { return m_cacheKey; }
 
 private:
+	// Capture and publish form one operation. An in-flight pre-input frame
+	// must never reappear in the cache after a command finishes.
+	mutable std::mutex m_io;
+	template<class Command> void dispatch(Command command);
 	std::unique_ptr<IController> m_inner;
 	std::string m_cacheKey;
 	int m_maxAgeMs;

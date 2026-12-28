@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,9 +31,11 @@ public:
 		InstanceConfig config,
 		std::string instanceKey);
 
-	IController& controller() { return m_controller; }
+	// Validate each dispatch, including Python plugin commands and zero-delay repeats.
+	IController& controller();
 	VisionEngine& vision() { return m_vision; }
 	IOcrEngine* ocr() { return m_ocr; }
+	std::vector<OcrResult> recognizeText(const cv::Mat& image, const std::string& config);
 	TaskEngine& engine() { return m_engine; }
 	const InstanceConfig& config() const { return m_config; }
 	const std::string& instanceKey() const { return m_instanceKey; }
@@ -56,7 +60,7 @@ public:
 		int intervalMs);
 
 	const std::optional<MatchResult>& lastMatch() const { return m_lastMatch; }
-	void clearLastMatch() { m_lastMatch.reset(); }
+	void clearLastMatch() { m_lastMatch.reset(); m_matchEpoch.reset(); }
 
 	bool shouldStop() const;
 	bool waitIfPaused() const;
@@ -84,12 +88,21 @@ private:
 	IController& m_controller;
 	VisionEngine& m_vision;
 	IOcrEngine* m_ocr;
+	struct OcrEntry
+	{
+		cv::Mat image;
+		std::string config;
+		std::vector<OcrResult> results;
+		std::chrono::steady_clock::time_point expires;
+	};
+	std::vector<OcrEntry> m_ocrCache;
 	InstanceConfig m_config;
 	std::string m_instanceKey;
 	nlohmann::json m_state = nlohmann::json::object();
 	nlohmann::json m_defaults = nlohmann::json::object();
 	cv::Mat m_lastCapture;
 	std::optional<MatchResult> m_lastMatch;
+	std::optional<std::uint64_t> m_matchEpoch;
 	int m_screenshotCounter = 0;
 	int m_failureCounter = 0;
 };

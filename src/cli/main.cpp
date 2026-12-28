@@ -32,6 +32,7 @@ void printUsage(const char* argv0)
 } // namespace
 
 int main(int argc, char* argv[])
+try
 {
 	std::signal(SIGINT, handleSignal);
 #ifdef SIGTERM
@@ -39,7 +40,7 @@ int main(int argc, char* argv[])
 #endif
 
 	std::string taskPath;
-	std::string configPath = "configs/config.json";
+	std::string configPath = ase::InstanceConfig::defaultPath();
 	std::string entryOverride;
 
 	for (int i = 1; i < argc; ++i)
@@ -125,6 +126,7 @@ int main(int argc, char* argv[])
 
 	ase::OcrClientOptions ocrOpts;
 	ocrOpts.host = cfg.ocrHost;
+	ocrOpts.socketTimeoutMs = cfg.ocrTimeoutMs;
 	ocrOpts.port = cfg.ocrPort;
 	ocrOpts.executablePath = cfg.ocrExecutable;
 	ocrOpts.configName = cfg.ocrConfig;
@@ -136,4 +138,9 @@ int main(int argc, char* argv[])
 	const bool ok = engine.runTaskFile(resolvedTask, entryOverride);
 	ase::OcrServicePool::shutdownAll();
 	return ok ? 0 : 1;
+}
+catch (const std::exception& ex)
+{
+	std::cerr << "Error: " << ex.what() << '\n';
+	return 1;
 }

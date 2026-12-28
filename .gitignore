@@ -56,3 +56,9 @@ venv/
 # User local assets (template screenshots)
 resource/images/**/*.png
 !resource/images/**/README.md
+
+# Per-machine instance settings and the last known good configuration
+/configs/config_instance_*.json
+/configs/*.json.bak
+
+/configs/local/

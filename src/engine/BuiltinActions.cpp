@@ -175,8 +175,7 @@ std::optional<MatchResult> recognizeTemplate(
 	const std::string tplPath = spec.value("template", std::string{});
 	if (tplPath.empty())
 	{
-		ctx.logError("Template recognizer missing 'template' field");
-		return std::nullopt;
+		throw std::invalid_argument("Template recognizer missing 'template' field");
 	}
 
 	const TemplateMatchOptions opts = buildTemplateOptions(ctx, spec);
@@ -197,8 +196,7 @@ std::optional<MatchResult> recognizeMultiTemplate(
 	const std::string tplPath = spec.value("template", std::string{});
 	if (tplPath.empty())
 	{
-		ctx.logError("multi_template recognizer missing 'template' field");
-		return std::nullopt;
+		throw std::invalid_argument("multi_template recognizer missing 'template' field");
 	}
 
 	const TemplateMatchOptions opts = buildTemplateOptions(ctx, spec);
@@ -256,8 +254,7 @@ std::optional<MatchResult> recognizePixel(
 {
 	if (frame.empty() || !spec.contains("points") || !spec["points"].is_array() || spec["points"].empty())
 	{
-		ctx.logError("Pixel recognizer requires non-empty 'points' array");
-		return std::nullopt;
+		throw std::invalid_argument("Pixel recognizer requires non-empty 'points' array");
 	}
 
 	const auto& pts = spec["points"];
@@ -365,8 +362,7 @@ std::optional<MatchResult> recognizeComposite(
 
 	if (!hasAllOf && !hasAnyOf && !hasNot)
 	{
-		ctx.logError("Composite recognizer requires at least one of 'allOf', 'anyOf', or 'not'");
-		return std::nullopt;
+		throw std::invalid_argument("Composite recognizer requires at least one of 'allOf', 'anyOf', or 'not'");
 	}
 
 	std::optional<MatchResult> primaryMatch;
@@ -451,8 +447,7 @@ std::optional<MatchResult> recognizeOcr(
 {
 	if (!ctx.ocr())
 	{
-		ctx.logError("OCR recognizer requested but no OCR engine is configured");
-		return std::nullopt;
+		throw std::invalid_argument("OCR recognizer requested but no OCR engine is configured");
 	}
 
 	cv::Point roiOffset(0, 0);
@@ -467,7 +462,7 @@ std::optional<MatchResult> recognizeOcr(
 	const double minScore = spec.value("minScore", 0.5);
 	const bool useRegex = spec.value("regex", false);
 
-	const auto results = ctx.ocr()->recognize(targetImg, ocrConfig);
+	const auto results = ctx.recognizeText(targetImg, ocrConfig);
 
 	nlohmann::json ocrList = nlohmann::json::array();
 	for (const auto& item : results)
@@ -494,8 +489,10 @@ std::optional<MatchResult> recognizeOcr(
 
 	if (targetText.empty())
 	{
-		if (results.empty()) return std::nullopt;
-		const auto& first = results.front();
+		const auto it = std::find_if(results.begin(), results.end(),
+			[minScore](const auto& r) { return r.score >= minScore; });
+		if (it == results.end()) return std::nullopt;
+		const auto& first = *it;
 		MatchResult out;
 		out.bounds = cv::Rect(first.bounds.x + roiOffset.x, first.bounds.y + roiOffset.y, first.bounds.width, first.bounds.height);
 		out.center = cv::Point(out.bounds.x + out.bounds.width / 2, out.bounds.y + out.bounds.height / 2);
@@ -514,8 +511,7 @@ std::optional<MatchResult> recognizeOcr(
 		}
 		catch (const std::regex_error& ex)
 		{
-			ctx.logError(std::string("Invalid OCR regex '") + targetText + "': " + ex.what());
-			return std::nullopt;
+			throw std::invalid_argument(std::string("Invalid OCR regex '") + targetText + "': " + ex.what());
 		}
 	}
 
@@ -548,6 +544,7 @@ std::optional<MatchResult> recognizeDirect(
 	const cv::Mat& /*frame*/)
 {
 	const cv::Size sz = ctx.screenSize();
+	if (sz.empty()) throw std::runtime_error("Cannot determine target size");
 	MatchResult out;
 	out.score = 1.0;
 
@@ -569,15 +566,15 @@ std::optional<MatchResult> recognizeDirect(
 
 	if (spec.contains("x") && spec.contains("y"))
 	{
-		const int px = ctx.resolveX(spec["x"], sz.width);
-		const int py = ctx.resolveY(spec["y"], sz.height);
+		const bool pixels = spec.value("unit", "") == "px";
+		const int px = pixels ? spec.at("x").get<int>() : ctx.resolveX(spec["x"], sz.width);
+		const int py = pixels ? spec.at("y").get<int>() : ctx.resolveY(spec["y"], sz.height);
 		out.center = cv::Point(px, py);
 		out.bounds = cv::Rect(px, py, 1, 1);
 		return out;
 	}
 
-	ctx.logError("Direct recognizer requires either 'x'/'y' or 'box': [x1, y1, x2, y2]");
-	return std::nullopt;
+	throw std::invalid_argument("Direct recognizer requires either 'x'/'y' or 'box': [x1, y1, x2, y2]");
 }
 
 // ---------- Built-in Actions ----------
@@ -586,8 +583,7 @@ std::optional<MatchResult> resolveStepTarget(ExecutionContext& ctx, const nlohma
 {
 	if (!step.contains("recognizer") || !step["recognizer"].is_object())
 	{
-		ctx.logError("Step missing 'recognizer' object");
-		return std::nullopt;
+		throw std::invalid_argument("Step missing 'recognizer' object");
 	}
 	const int timeoutMs = stepIntOrDefault(ctx, step, "timeoutMs", 0);
 	const int intervalMs = stepIntOrDefault(ctx, step, "intervalMs", 500);
@@ -609,7 +605,7 @@ ActionResult actionClickCommon(ExecutionContext& ctx, const nlohmann::json& step
 	auto target = resolveStepTarget(ctx, step);
 	if (!target)
 	{
-		return ActionResult::failed();
+		return ActionResult::timeout();
 	}
 
 	int tx = target->center.x;
@@ -682,7 +678,7 @@ ActionResult actionWaitFor(ExecutionContext& ctx, const nlohmann::json& step)
 	auto target = resolveStepTarget(ctx, step);
 	if (!target)
 	{
-		return ActionResult::failed();
+		return ActionResult::timeout();
 	}
 	const int afterMs = step.value("afterDelayMs", 0);
 	if (afterMs > 0 && !ctx.sleepMs(afterMs)) return ActionResult::failed();
@@ -706,7 +702,7 @@ ActionResult actionWaitVanish(ExecutionContext& ctx, const nlohmann::json& step)
 	auto res = ctx.waitResolveRecognizer(invertedSpec, timeoutMs, intervalMs);
 	if (!res)
 	{
-		return ActionResult::failed();
+		return ActionResult::timeout();
 	}
 
 	const int afterMs = step.value("afterDelayMs", 0);
@@ -799,7 +795,7 @@ ActionResult actionKeyPress(ExecutionContext& ctx, const nlohmann::json& step)
 	{
 		if (!resolveStepTarget(ctx, step).has_value())
 		{
-			return ActionResult::failed();
+			return ActionResult::timeout();
 		}
 	}
 
@@ -830,7 +826,7 @@ ActionResult actionInputText(ExecutionContext& ctx, const nlohmann::json& step)
 		auto target = resolveStepTarget(ctx, step);
 		if (!target.has_value())
 		{
-			return ActionResult::failed();
+			return ActionResult::timeout();
 		}
 		if (step.value("click", params.value("click", false)))
 		{
@@ -896,7 +892,7 @@ ActionResult actionOcr(ExecutionContext& ctx, const nlohmann::json& step)
 	auto target = resolveStepTarget(ctx, step);
 	if (!target)
 	{
-		return ActionResult::failed();
+		return ActionResult::timeout();
 	}
 
 	if (step.contains("saveAs") && step["saveAs"].is_string())

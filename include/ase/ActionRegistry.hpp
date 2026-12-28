@@ -21,6 +21,9 @@ struct ActionResult
 {
 	bool ok = true;
 	std::optional<std::vector<std::string>> nextOverride;
+	bool timedOut = false;
+
+	static ActionResult timeout() { return ActionResult{ false, std::nullopt, true }; }
 
 	static ActionResult succeeded() { return ActionResult{ true, std::nullopt }; }
 	static ActionResult failed() { return ActionResult{ false, std::nullopt }; }

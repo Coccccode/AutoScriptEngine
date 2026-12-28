@@ -1,0 +1,38 @@
+{
+  "instanceName": "实例1",
+  "controlMode": "window",
+  "captureBackend": "auto",
+  "inputMode": "send_message",
+  "windowName": "ASE-SelfCheck-NoTarget",
+  "targetWindowName": "",
+  "adbPath": "adb",
+  "deviceSerial": "",
+  "adbPersistentShell": true,
+  "device": null,
+  "ocr": {
+    "host": "127.0.0.1",
+    "port": 8888,
+    "executable": "",
+    "config": "config_chinese.txt",
+    "autoStart": false,
+    "timeoutMs": 10000
+  },
+  "baseWidth": 1280,
+  "captureFps": 30,
+  "debugSaveScreenshots": false,
+  "saveFailureSnapshots": false,
+  "humanizeInput": true,
+  "artifactsDir": "artifacts",
+  "taskFile": "self_check.json",
+  "runTaskName": "",
+  "playlist": [],
+  "playlistRepeat": 1,
+  "schedule": {
+    "enabled": false,
+    "mode": "daily",
+    "dailyTime": "08:00",
+    "intervalMinutes": 60,
+    "usePlaylist": true
+  },
+  "$schema": "../schemas/config.schema.json"
+}

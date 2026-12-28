@@ -9,11 +9,13 @@ import platform
 import subprocess
 import sys
 import threading
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG_DIR = ROOT / "configs"
+LEGACY_CONFIG_DIR = ROOT / "configs"
+CONFIG_DIR = Path(os.environ.get("ASE_CONFIG_DIR") or LEGACY_CONFIG_DIR / "local").resolve()
 TASKS_DIR = ROOT / "tasks"
 PLUGINS_DIR = ROOT / "plugins"
 RESOURCE_IMAGES_DIR = ROOT / "resource" / "images"
@@ -48,7 +50,16 @@ def load_json(path: Path, default: Any) -> Any:
 
 def save_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def discover_plugins() -> list[dict[str, Any]]:
@@ -371,7 +382,7 @@ class TaskBridge:
             and hasattr(engine, "resume_task")
         )
 
-    def start(self, task_file: Path, entry: str = "") -> None:
+    def start(self, task_file: Path, entry: str = "", *, debug: bool = False) -> None:
         if self.is_running():
             raise RuntimeError("当前实例已有任务正在运行")
         if engine is None:
@@ -381,11 +392,13 @@ class TaskBridge:
             )
 
         entry_str = entry if isinstance(entry, str) else ""
+        if hasattr(engine, "prepare_task"):
+            engine.prepare_task(str(self.config_path))
         self._running = True
         self._paused = False
         self._worker = threading.Thread(
             target=self._run,
-            args=(str(task_file), str(self.config_path), entry_str),
+            args=(str(task_file), str(self.config_path), entry_str, debug),
             daemon=True,
         )
         self._worker.start()
@@ -399,7 +412,7 @@ class TaskBridge:
         except Exception:
             pass
 
-    def _run(self, task_file: str, config_path: str, entry: str) -> None:
+    def _run(self, task_file: str, config_path: str, entry: str, debug: bool = False) -> None:
         ok = False
         has_event_cb = engine is not None and hasattr(engine, "set_event_callback")
         if has_event_cb and self.on_event is not None:
@@ -408,7 +421,13 @@ class TaskBridge:
             except Exception:
                 has_event_cb = False
         try:
-            ok = bool(engine.run_task(task_file, config_path, entry, self.on_log))
+            kwargs = {"reset_stop": False} if hasattr(engine, "prepare_task") else {}
+            if debug:
+                if not hasattr(engine, "step_task"):
+                    raise RuntimeError("请重新编译引擎后使用调试功能")
+                task = json.loads(Path(task_file).read_text(encoding="utf-8"))
+                kwargs.update(breakpoints=task.get("breakpoints", []), pause_on_entry=True)
+            ok = bool(engine.run_task(task_file, config_path, entry, self.on_log, **kwargs))
         except Exception as exc:
             self.on_log(f"[ERROR] 引擎异常: {exc}")
         finally:
@@ -439,6 +458,12 @@ class TaskBridge:
         self.on_log("[WARN] 当前 C++ 引擎模块暂不支持暂停/恢复（请重新编译扩展）")
         return False
 
+    def step_once(self) -> bool:
+        if self.is_running() and hasattr(engine, "step_task") and engine.step_task(str(self.config_path)):
+            self._paused = False
+            return True
+        return False
+
     def resume(self) -> bool:
         if not self.is_running():
             return False
@@ -454,13 +479,12 @@ class TaskBridge:
         self._paused = False
         return False
 
+    def join(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            self._worker.join()
+
     def stop(self) -> None:
         self._paused = False
         if engine is not None:
-            if hasattr(engine, "resume_task"):
-                try:
-                    engine.resume_task(str(self.config_path))
-                except Exception:
-                    pass
             engine.request_stop(str(self.config_path))
         self.on_log("[INFO] 已发送停止信号")

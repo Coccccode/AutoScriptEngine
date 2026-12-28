@@ -55,6 +55,47 @@ ExecutionContext::ExecutionContext(
 {
 }
 
+IController& ExecutionContext::controller()
+{
+	if (!waitIfPaused()) throw std::runtime_error("Task stopped before input");
+	if (!m_controller.isConnected()) throw std::runtime_error("Input target disconnected");
+	if (!waitIfPaused()) throw std::runtime_error("Task stopped before input");
+	if (m_matchEpoch && *m_matchEpoch != TaskControl::pauseEpoch(m_instanceKey))
+		throw std::runtime_error("Target predates pause; recognize again before input");
+	return m_controller;
+}
+
+std::vector<OcrResult> ExecutionContext::recognizeText(const cv::Mat& image, const std::string& config)
+{
+	using Clock = std::chrono::steady_clock;
+	if (!m_ocr || image.empty()) return {};
+	const auto now = Clock::now();
+	m_ocrCache.erase(std::remove_if(m_ocrCache.begin(), m_ocrCache.end(),
+		[now](const OcrEntry& entry) { return entry.expires <= now; }), m_ocrCache.end());
+	const auto bytes = [](const cv::Mat& mat) { return mat.total() * mat.elemSize(); };
+	size_t used = 0;
+	for (const auto& entry : m_ocrCache)
+	{
+		used += bytes(entry.image);
+		if (entry.config == config && image.size() == entry.image.size() &&
+			image.type() == entry.image.type() && cv::norm(image, entry.image, cv::NORM_INF) == 0)
+			return entry.results;
+	}
+	// Keep ROI-local coordinates. A failed transport must never turn into a cached miss.
+	auto results = m_ocr->recognize(image, config);
+	constexpr size_t budget = 8 * 1024 * 1024;
+	if (bytes(image) <= budget)
+	{
+		while (m_ocrCache.size() >= 4 || used + bytes(image) > budget)
+		{
+			used -= bytes(m_ocrCache.front().image);
+			m_ocrCache.erase(m_ocrCache.begin());
+		}
+		m_ocrCache.push_back({image.clone(), config, results, Clock::now() + std::chrono::seconds(1)});
+	}
+	return results;
+}
+
 cv::Mat ExecutionContext::capture()
 {
 	cv::Mat frame = m_controller.captureScreen();
@@ -72,10 +113,7 @@ cv::Size ExecutionContext::screenSize()
 
 std::optional<MatchResult> ExecutionContext::resolveRecognizer(const nlohmann::json& recognizerSpec)
 {
-	if (!recognizerSpec.is_object())
-	{
-		return std::nullopt;
-	}
+	if (!recognizerSpec.is_object()) throw std::invalid_argument("Invalid recognizer");
 
 	const std::string type = recognizerSpec.value("type", std::string("template"));
 	cv::Mat frame;
@@ -84,8 +122,7 @@ std::optional<MatchResult> ExecutionContext::resolveRecognizer(const nlohmann::j
 		frame = capture();
 		if (frame.empty())
 		{
-			logWarn("Capture returned empty frame for recognizer: " + type);
-			return std::nullopt;
+			throw std::runtime_error("Capture returned empty frame for recognizer: " + type);
 		}
 	}
 
@@ -96,25 +133,27 @@ std::optional<MatchResult> ExecutionContext::resolveRecognizer(
 	const nlohmann::json& recognizerSpec,
 	const cv::Mat& frame)
 {
-	if (!recognizerSpec.is_object())
-	{
-		return std::nullopt;
-	}
+	if (!recognizerSpec.is_object()) throw std::invalid_argument("Invalid recognizer");
 
 	const std::string type = recognizerSpec.value("type", std::string("template"));
 	auto handler = m_engine.findRecognizer(type);
 	if (!handler)
 	{
-		logError("Unknown recognizer type: " + type);
-		return std::nullopt;
+		throw std::runtime_error("Unknown recognizer type: " + type);
 	}
 
 	if (type != "direct" && frame.empty())
 	{
-		logWarn("Empty frame provided for recognizer: " + type);
-		return std::nullopt;
+		throw std::runtime_error("Empty frame provided for recognizer: " + type);
 	}
 
+	if (recognizerSpec.contains("roi"))
+	{
+		const auto& roi = recognizerSpec.at("roi");
+		cv::Point offset;
+		if (!roi.is_object() || (type != "direct" && VisionEngine::applyRoi(frame, roi, offset).empty()))
+			throw std::invalid_argument("Invalid or out-of-frame ROI");
+	}
 	auto match = handler(*this, recognizerSpec, frame);
 
 	const bool invert = recognizerSpec.value("invert", false);
@@ -170,9 +209,13 @@ std::optional<MatchResult> ExecutionContext::waitResolveRecognizer(
 			return std::nullopt;
 		}
 
+		const auto epoch = TaskControl::pauseEpoch(m_instanceKey);
 		auto match = resolveRecognizer(recognizerSpec);
+		if (!waitIfPaused()) return std::nullopt;
+		if (epoch != TaskControl::pauseEpoch(m_instanceKey)) continue;
 		if (match.has_value())
 		{
+			m_matchEpoch = epoch;
 			return match;
 		}
 

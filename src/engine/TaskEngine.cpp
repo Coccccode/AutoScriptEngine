@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #include "ase/TaskControl.hpp"
@@ -15,19 +17,18 @@ namespace
 std::vector<std::string> parseNextList(const nlohmann::json& node)
 {
 	std::vector<std::string> list;
-	if (node.is_string())
+	const auto append = [&](const nlohmann::json& value) {
+		if (!value.is_string() || value.get_ref<const std::string&>().empty())
+			throw std::invalid_argument("Transition requires a non-empty step ID");
+		list.push_back(value.get<std::string>());
+	};
+	if (node.is_array())
 	{
-		list.push_back(node.get<std::string>());
+		for (const auto& item : node) append(item);
 	}
-	else if (node.is_array())
+	else
 	{
-		for (const auto& item : node)
-		{
-			if (item.is_string())
-			{
-				list.push_back(item.get<std::string>());
-			}
-		}
+		append(node);
 	}
 	return list;
 }
@@ -102,13 +103,11 @@ RecognizerHandler TaskEngine::findRecognizer(const std::string& name) const
 	return ActionRegistry::global().findRecognizer(name);
 }
 
-nlohmann::json TaskEngine::resolveVars(const nlohmann::json& node, const nlohmann::json& vars)
+namespace
 {
-	if (!vars.is_object() || vars.empty())
-	{
-		return node;
-	}
-
+nlohmann::json expandVars(const nlohmann::json& node, const nlohmann::json& vars,
+	std::unordered_set<std::string>& active)
+{
 	if (node.is_string())
 	{
 		const auto s = node.get<std::string>();
@@ -116,10 +115,11 @@ nlohmann::json TaskEngine::resolveVars(const nlohmann::json& node, const nlohman
 		if (s.rfind(kPrefix, 0) == 0)
 		{
 			const std::string varName = s.substr(6);
-			if (vars.contains(varName))
-			{
-				return resolveVars(vars[varName], vars);
-			}
+			if (!vars.contains(varName)) throw std::invalid_argument("Undefined variable: " + varName);
+			if (!active.insert(varName).second) throw std::invalid_argument("Variable cycle: " + varName);
+			auto value = expandVars(vars.at(varName), vars, active);
+			active.erase(varName);
+			return value;
 		}
 		return node;
 	}
@@ -129,7 +129,7 @@ nlohmann::json TaskEngine::resolveVars(const nlohmann::json& node, const nlohman
 		nlohmann::json out = nlohmann::json::array();
 		for (const auto& elem : node)
 		{
-			out.push_back(resolveVars(elem, vars));
+			out.push_back(expandVars(elem, vars, active));
 		}
 		return out;
 	}
@@ -139,84 +139,74 @@ nlohmann::json TaskEngine::resolveVars(const nlohmann::json& node, const nlohman
 		nlohmann::json out = nlohmann::json::object();
 		for (auto it = node.begin(); it != node.end(); ++it)
 		{
-			out[it.key()] = resolveVars(it.value(), vars);
+			out[it.key()] = expandVars(it.value(), vars, active);
 		}
 		return out;
 	}
 
 	return node;
 }
+} // namespace
 
-bool TaskEngine::runWatchdogs(
+nlohmann::json TaskEngine::resolveVars(const nlohmann::json& node, const nlohmann::json& vars)
+{
+	std::unordered_set<std::string> active;
+	return expandVars(node, vars, active);
+}
+
+TaskEngine::WatchdogOutcome TaskEngine::runWatchdogs(
 	const std::string& taskName,
 	const std::string& currentStepId,
-	std::vector<ActiveWatchdog>& watchdogs)
+	std::vector<ActiveWatchdog>& watchdogs,
+	std::vector<std::string>& redirect)
 {
 	if (watchdogs.empty() || TaskControl::shouldStop(m_instanceKey))
 	{
-		return false;
+		return WatchdogOutcome::NoneMatched;
 	}
 
 	const auto now = std::chrono::steady_clock::now();
-	bool anyEligible = false;
-	for (const auto& wd : watchdogs)
-	{
-		if (!wd.spec.contains("recognizer") || !wd.spec["recognizer"].is_object())
-		{
-			continue;
-		}
-		if (wd.hasTriggered && wd.cooldownMs > 0)
-		{
-			const auto sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-				now - wd.lastTriggered).count();
-			if (sinceMs < wd.cooldownMs)
-			{
-				continue;
-			}
-		}
-		anyEligible = true;
-		break;
-	}
+	const auto eligible = [now](const ActiveWatchdog& wd) {
+		if (!wd.spec.contains("recognizer") || !wd.spec["recognizer"].is_object()) return false;
+		if (wd.maxTriggers && wd.triggers >= wd.maxTriggers) return false;
+		return !wd.triggers || now - wd.lastTriggered >= std::chrono::milliseconds(wd.cooldownMs);
+	};
+	if (std::none_of(watchdogs.begin(), watchdogs.end(), eligible))
+		return WatchdogOutcome::NoneMatched;
 
-	if (!anyEligible)
-	{
-		return false;
-	}
-
+	const auto epoch = TaskControl::pauseEpoch(m_instanceKey);
 	cv::Mat frame = m_context->capture();
 	if (frame.empty())
 	{
-		return false;
+		return WatchdogOutcome::NoneMatched;
 	}
 
 	for (auto& wd : watchdogs)
 	{
 		if (TaskControl::shouldStop(m_instanceKey))
 		{
-			return false;
+			return WatchdogOutcome::NoneMatched;
 		}
-		if (!wd.spec.contains("recognizer") || !wd.spec["recognizer"].is_object())
+		if (!eligible(wd)) continue;
+
+		std::optional<MatchResult> match;
+		try
 		{
+			match = m_context->resolveRecognizer(wd.spec["recognizer"], frame);
+		}
+		catch (const std::exception& ex)
+		{
+			m_context->logError("Watchdog " + wd.name + ": " + ex.what());
 			continue;
 		}
-		if (wd.hasTriggered && wd.cooldownMs > 0)
-		{
-			const auto sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-				now - wd.lastTriggered).count();
-			if (sinceMs < wd.cooldownMs)
-			{
-				continue;
-			}
-		}
-
-		auto match = m_context->resolveRecognizer(wd.spec["recognizer"], frame);
 		if (!match.has_value())
 		{
 			continue;
 		}
 
+		if (!m_context->waitIfPaused() || epoch != TaskControl::pauseEpoch(m_instanceKey)) return WatchdogOutcome::NoneMatched;
 		wd.lastTriggered = std::chrono::steady_clock::now();
-		wd.hasTriggered = true;
+		++wd.triggers;
 
 		const std::string actionName = wd.spec.value("action", std::string("click"));
 		const std::string wdLabel = wd.name.empty() ? "watchdog" : wd.name;
@@ -228,11 +218,10 @@ bool TaskEngine::runWatchdogs(
 		ev.taskName = taskName;
 		ev.stepId = wdLabel;
 		ev.action = actionName;
-		ev.ok = true;
+		ev.ok = false;
 		ev.score = match->score;
 		ev.bounds = match->bounds;
 		ev.message = "Triggered during step '" + currentStepId + "'";
-		m_context->emitEvent(ev);
 
 		auto handler = findAction(actionName);
 		if (handler)
@@ -243,6 +232,7 @@ bool TaskEngine::runWatchdogs(
 			{
 				execSpec["recognizer"] = {
 					{ "type", "direct" },
+					{ "unit", "px" },
 					{ "x", match->center.x },
 					{ "y", match->center.y }
 				};
@@ -255,7 +245,7 @@ bool TaskEngine::runWatchdogs(
 
 			try
 			{
-				handler(*m_context, execSpec);
+				ev.ok = handler(*m_context, execSpec).ok;
 			}
 			catch (const std::exception& ex)
 			{
@@ -267,10 +257,19 @@ bool TaskEngine::runWatchdogs(
 			m_context->logError("Unknown watchdog action '" + actionName + "' in watchdog '" + wdLabel + "'");
 		}
 
-		return true;
+		if (!ev.ok) ev.message = "Watchdog action failed";
+		m_context->emitEvent(ev);
+		if (m_context->state().value("_stopWorkflow", false)) return WatchdogOutcome::Stop;
+		if (!ev.ok) return WatchdogOutcome::NoneMatched;
+		if (wd.spec.contains("next"))
+		{
+			redirect = parseNextList(wd.spec["next"]);
+			return WatchdogOutcome::Redirect;
+		}
+		return WatchdogOutcome::Recovered;
 	}
 
-	return false;
+	return WatchdogOutcome::NoneMatched;
 }
 
 nlohmann::json TaskEngine::testStep(const nlohmann::json& stepJson, const nlohmann::json& vars)
@@ -365,6 +364,7 @@ bool TaskEngine::runTaskFile(const std::filesystem::path& filePath, const std::s
 }
 
 bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& entryOverride, int depth)
+try
 {
 	if (depth > kMaxNestingDepth)
 	{
@@ -393,12 +393,21 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 		m_context->logInfo("Starting task: " + taskName);
 	}
 
-	const nlohmann::json prevDefaults = m_context->defaults();
-	if (taskRoot.contains("defaults") && taskRoot["defaults"].is_object())
+	struct RestoreContext
 	{
-		m_context->defaults() = taskRoot["defaults"];
-	}
-	const int prevDepth = m_context->state().value("_depth", 0);
+		ExecutionContext& ctx;
+		nlohmann::json defaults;
+		int depth;
+		nlohmann::json currentStep;
+		~RestoreContext()
+		{
+			ctx.defaults() = std::move(defaults);
+			ctx.state()["_depth"] = depth;
+			if (currentStep.is_null()) ctx.state().erase("_currentStepId");
+			else ctx.state()["_currentStepId"] = std::move(currentStep);
+		}
+	} restore{ *m_context, m_context->defaults(), m_context->state().value("_depth", 0),
+		m_context->state().value("_currentStepId", nlohmann::json(nullptr)) };
 	m_context->state()["_depth"] = depth;
 	m_context->state().erase("_stopWorkflow");
 	m_context->state().erase("_stopSuccess");
@@ -407,7 +416,20 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 	const nlohmann::json vars = taskRoot.contains("vars") && taskRoot["vars"].is_object()
 		? taskRoot["vars"]
 		: nlohmann::json::object();
+	if (taskRoot.contains("defaults") && taskRoot["defaults"].is_object())
+	{
+		m_context->defaults() = resolveVars(taskRoot["defaults"], vars);
+	}
 	const nlohmann::json steps = resolveVars(taskRoot["steps"], vars);
+	// Reject malformed control flow before dispatching any action.
+	for (const auto& step : steps)
+	{
+		if (!step.is_object()) throw std::invalid_argument("Invalid step object");
+		for (const auto* field : {"next", "onFailure", "onTimeout", "onTrue", "onFalse", "body"})
+		{
+			if (step.contains(field)) parseNextList(step.at(field));
+		}
+	}
 
 	std::vector<std::string> candidateSteps;
 	if (!entryOverride.empty())
@@ -422,8 +444,6 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 	if (candidateSteps.empty())
 	{
 		m_context->logError("Task '" + taskName + "' has no entry step");
-		m_context->defaults() = prevDefaults;
-		m_context->state()["_depth"] = prevDepth;
 		return false;
 	}
 
@@ -436,7 +456,9 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 		ActiveWatchdog wd;
 		wd.name = resolved.value("name", std::string("watchdog_") + std::to_string(activeWatchdogs.size()));
 		wd.cooldownMs = std::max(0, resolved.value("cooldownMs", 2000));
+		wd.maxTriggers = std::max(0, resolved.value("maxTriggers", 0));
 		wd.priority = resolved.value("priority", 0);
+		if (resolved.contains("next")) parseNextList(resolved["next"]);
 		wd.spec = std::move(resolved);
 		activeWatchdogs.push_back(std::move(wd));
 	};
@@ -459,7 +481,8 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 			return a.priority > b.priority;
 		});
 
-	const int watchdogIntervalSteps = taskRoot.value("watchdogIntervalSteps", m_watchdogIntervalSteps);
+	const int watchdogIntervalSteps = taskRoot.value("watchdogIntervalSteps",
+		m_context->defaults().value("watchdogIntervalSteps", m_watchdogIntervalSteps));
 	const int maxIterations = taskRoot.value("maxIterations", kDefaultMaxIterations);
 
 	const auto taskStart = std::chrono::steady_clock::now();
@@ -479,7 +502,7 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 	bool workflowStopped = false;
 	std::string finishMessage = "stopped";
 
-	while (iterations++ < maxIterations)
+	while (true)
 	{
 		if (!m_context->waitIfPaused())
 		{
@@ -498,26 +521,19 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 
 		if (candidateIdx >= candidateSteps.size())
 		{
-			candidateIdx = 0;
-			if (!m_context->sleepMs(250))
-			{
-				finishMessage = "stopped";
-				break;
-			}
+			finishMessage = "All candidate steps failed";
+			m_context->logError(finishMessage);
+			break;
 		}
+		if (iterations >= maxIterations)
+		{
+			finishMessage = "maxIterations exceeded";
+			m_context->logError("Task '" + taskName + "' exceeded maxIterations (" + std::to_string(maxIterations) + ")");
+			break;
+		}
+		++iterations;
 
 		const std::string stepId = candidateSteps[candidateIdx];
-
-		if (!activeWatchdogs.empty() &&
-			watchdogIntervalSteps > 0 &&
-			iterations > 1 &&
-			((iterations - 1) % watchdogIntervalSteps == 0))
-		{
-			if (runWatchdogs(taskName, stepId, activeWatchdogs))
-			{
-				continue;
-			}
-		}
 
 		if (!steps.contains(stepId) || !steps[stepId].is_object())
 		{
@@ -557,32 +573,30 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 		if (!handler)
 		{
 			m_context->logError("Unknown action '" + actionName + "' in step '" + stepId + "'");
-			StepEvent failEv;
-			failEv.type = "step_failed";
-			failEv.instanceKey = m_instanceKey;
-			failEv.taskName = taskName;
-			failEv.stepId = stepId;
-			failEv.action = actionName;
-			failEv.ok = false;
-			failEv.attempt = 1;
-			failEv.message = "Unknown action: " + actionName;
-			m_context->emitEvent(failEv);
-			++candidateIdx;
-			continue;
+			handler = [](ExecutionContext&, const nlohmann::json&) { return ActionResult::failed(); };
 		}
 
 		m_context->state()["_currentStepId"] = stepId;
 
-		const int maxRetries = std::max(0, step.value("retries", 0));
-		const int retryDelayMs = std::max(0, step.value("retryDelayMs", 0));
+		const auto& defaults = m_context->defaults();
+		const int maxRetries = std::clamp(step.value("retries", defaults.value("retries", 0)), 0, 1000);
+		const int maxDelay = std::max(0, step.value("maxRetryDelayMs", defaults.value("maxRetryDelayMs", 60000)));
+		int retryDelayMs = std::clamp(step.value("retryDelayMs", defaults.value("retryDelayMs", 0)), 0, maxDelay);
+		const double backoff = std::max(1.0, step.value("retryBackoff", defaults.value("retryBackoff", 1.0)));
 
 		ActionResult result = ActionResult::failed();
 		bool watchdogRecovered = false;
+		WatchdogOutcome outcome = WatchdogOutcome::NoneMatched;
+		std::vector<std::string> redirect;
+		const auto checkWatchdogs = [&] {
+			outcome = runWatchdogs(taskName, stepId, activeWatchdogs, redirect);
+			return outcome == WatchdogOutcome::Redirect || outcome == WatchdogOutcome::Stop;
+		};
 		bool stopRequested = false;
 		int finalAttempt = 0;
 		int lastElapsedMs = 0;
 
-		for (int attempt = 1; attempt <= 1 + maxRetries; ++attempt)
+		for (int attempt = 1; attempt <= 1 + maxRetries + int(watchdogRecovered); ++attempt)
 		{
 			if (!m_context->waitIfPaused())
 			{
@@ -590,6 +604,34 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 				break;
 			}
 
+			if (TaskControl::checkpoint(m_instanceKey, stepId, depth))
+			{
+				StepEvent paused;
+				paused.type = "step_paused";
+				paused.instanceKey = m_instanceKey;
+				paused.taskName = taskName;
+				paused.stepId = stepId;
+				paused.action = actionName;
+				paused.attempt = attempt;
+				paused.variables = nlohmann::json::object();
+				for (const auto& [key, value] : m_context->state().items())
+				{
+					if (!key.empty() && key.front() != '_') paused.variables[key] = value;
+				}
+				m_context->emitEvent(paused);
+				if (!m_context->waitIfPaused())
+				{
+					stopRequested = true;
+					break;
+				}
+			}
+			// Periodic checks must never consume the entire iteration or starve the step.
+			if (attempt == 1 && watchdogIntervalSteps > 0 && iterations > 1 &&
+				(iterations - 1) % watchdogIntervalSteps == 0)
+			{
+				if (checkWatchdogs() || !m_context->waitIfPaused()) break;
+			}
+			if (!m_context->waitIfPaused()) break;
 			finalAttempt = attempt;
 			m_context->clearLastMatch();
 
@@ -673,22 +715,50 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 			}
 
 			// Step failed: scan watchdogs immediately before retrying or failing over
-			if (!activeWatchdogs.empty() && runWatchdogs(taskName, stepId, activeWatchdogs))
+			if (!watchdogRecovered && checkWatchdogs()) break;
+			if (!watchdogRecovered && outcome == WatchdogOutcome::Recovered)
 			{
+				// Allow one recovery attempt per step visit, independent of normal retries.
 				watchdogRecovered = true;
-				break;
+				continue;
 			}
 
-			if (attempt <= maxRetries)
+			if (attempt <= maxRetries + int(watchdogRecovered))
 			{
-				m_context->logDebug("Step '" + stepId + "' failed (attempt " + std::to_string(attempt) + "/" +
-					std::to_string(1 + maxRetries) + "), retrying");
+				StepEvent retry;
+				retry.type = "step_retry";
+				retry.instanceKey = m_instanceKey;
+				retry.taskName = taskName;
+				retry.stepId = stepId;
+				retry.action = actionName;
+				retry.attempt = attempt + 1;
+				retry.elapsedMs = lastElapsedMs;
+				retry.message = std::to_string(retryDelayMs) + " ms";
+				m_context->emitEvent(retry);
 				if (retryDelayMs > 0 && !m_context->sleepMs(retryDelayMs))
 				{
 					stopRequested = true;
 					break;
 				}
+				retryDelayMs = static_cast<int>(std::min<double>(maxDelay, retryDelayMs * backoff));
 			}
+		}
+
+		if (outcome == WatchdogOutcome::Stop)
+		{
+			auto& state = m_context->state();
+			completed = state.value("_stopSuccess", true);
+			finishMessage = state.value("_stopMessage", std::string("Watchdog stopped workflow"));
+			state.erase("_stopWorkflow");
+			state.erase("_stopSuccess");
+			state.erase("_stopMessage");
+			break;
+		}
+		if (outcome == WatchdogOutcome::Redirect)
+		{
+			candidateSteps = std::move(redirect);
+			candidateIdx = 0;
+			continue;
 		}
 
 		if (workflowStopped)
@@ -701,11 +771,6 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 			m_context->logInfo("Task '" + taskName + "' stopped by request");
 			finishMessage = "stopped";
 			break;
-		}
-
-		if (watchdogRecovered)
-		{
-			continue;
 		}
 
 		if (result.ok)
@@ -736,7 +801,7 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 				failEv.ok = false;
 				failEv.elapsedMs = lastElapsedMs;
 				failEv.attempt = finalAttempt;
-				failEv.message = "Step failed";
+				failEv.message = result.timedOut ? "Recognition timed out" : "Step failed";
 				m_context->emitEvent(failEv);
 			}
 
@@ -753,14 +818,16 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 				m_context->saveFailureDiagnostic(diagFrame, stepId, recSpec);
 			}
 
-			if (step.contains("onTimeout"))
+			if (result.timedOut && step.contains("onTimeout"))
 			{
 				candidateSteps = parseNextList(step["onTimeout"]);
+				if (candidateSteps.empty()) { finishMessage = "Recognition timed out"; break; }
 				candidateIdx = 0;
 			}
 			else if (step.contains("onFailure"))
 			{
 				candidateSteps = parseNextList(step["onFailure"]);
+				if (candidateSteps.empty()) { finishMessage = "Step failed"; break; }
 				candidateIdx = 0;
 			}
 			else
@@ -768,12 +835,6 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 				++candidateIdx;
 			}
 		}
-	}
-
-	if (!completed && !workflowStopped && iterations > maxIterations)
-	{
-		m_context->logError("Task '" + taskName + "' exceeded maxIterations (" + std::to_string(maxIterations) + ")");
-		finishMessage = "maxIterations exceeded";
 	}
 
 	{
@@ -787,9 +848,12 @@ bool TaskEngine::runTaskJson(const nlohmann::json& taskRoot, const std::string& 
 		m_context->emitEvent(finEv);
 	}
 
-	m_context->defaults() = prevDefaults;
-	m_context->state()["_depth"] = prevDepth;
 	return completed;
+}
+catch (const std::exception& ex)
+{
+	m_context->logError(std::string("Task error: ") + ex.what());
+	return false;
 }
 
 } // namespace ase

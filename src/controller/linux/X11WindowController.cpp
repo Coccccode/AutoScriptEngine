@@ -27,6 +27,8 @@ namespace ase
 
 namespace
 {
+// XSetErrorHandler is process-wide. Serialize temporary handlers across instances.
+std::mutex g_x11HandlerMutex;
 std::atomic<bool> g_x11ErrorOccurred{ false };
 
 int silentX11ErrorHandler(Display*, XErrorEvent*)
@@ -50,6 +52,7 @@ public:
 	bool hadError() const { return g_x11ErrorOccurred.load(); }
 
 private:
+	std::unique_lock<std::mutex> lock{g_x11HandlerMutex};
 	XErrorHandler m_prev = nullptr;
 };
 
@@ -240,7 +243,7 @@ bool X11WindowController::resolveWindowLocked()
 		const std::string cls = getWindowClass(m_display, w);
 		const bool titleMatch = !m_config.windowTitle.empty() && title.find(m_config.windowTitle) != std::string::npos;
 		const bool classMatch = !m_config.targetWindowClass.empty() && cls == m_config.targetWindowClass;
-		if (titleMatch || classMatch)
+		if ((m_config.windowTitle.empty() || titleMatch) && (m_config.targetWindowClass.empty() || classMatch))
 		{
 			m_window = w;
 			return true;
@@ -263,17 +266,25 @@ bool X11WindowController::isConnected() const
 bool X11WindowController::clientToRootLocked(int x, int y, int& rootX, int& rootY) const
 {
 	if (!m_display || m_window == 0) return false;
+	X11ErrorGuard guard;
 	Window child = 0;
-	return XTranslateCoordinates(m_display, m_window, DefaultRootWindow(m_display), x, y, &rootX, &rootY, &child) != 0;
+	return XTranslateCoordinates(m_display, m_window, DefaultRootWindow(m_display), x, y, &rootX, &rootY, &child) != 0 && !guard.hadError();
 }
 
 bool X11WindowController::useBackgroundSendEventLocked() const
 {
-	if (!m_display || m_window == 0 || m_window == DefaultRootWindow(m_display))
+	if (!m_display || !m_window) throw std::runtime_error("No X11 input target");
+	X11ErrorGuard guard;
+	XWindowAttributes attrs{};
+	if (!XGetWindowAttributes(m_display, m_window, &attrs) || guard.hadError() || attrs.map_state != IsViewable)
+		throw std::runtime_error("X11 input target is unavailable");
+	const std::string mode = toLowerTrim(m_config.inputMode);
+	if (m_window == DefaultRootWindow(m_display))
 	{
+		if (mode != "send_input" && mode != "xtest")
+			throw std::runtime_error("Desktop-wide X11 input requires explicit send_input mode");
 		return false;
 	}
-	const std::string mode = toLowerTrim(m_config.inputMode);
 	// send_input / xtest => hardware foreground cursor input;
 	// send_message / post_message / xsend_event => background XSendEvent without moving real cursor.
 	return mode != "send_input" && mode != "xtest";
@@ -297,8 +308,10 @@ void X11WindowController::sendButtonEventLocked(int x, int y, int rx, int ry, bo
 	ev.xbutton.same_screen = True;
 
 	const long mask = press ? ButtonPressMask : ButtonReleaseMask;
-	XSendEvent(m_display, m_window, True, mask, &ev);
-	XFlush(m_display);
+	X11ErrorGuard guard;
+	const auto sent = XSendEvent(m_display, m_window, True, mask, &ev);
+	XSync(m_display, False);
+	if (!sent || guard.hadError()) throw std::runtime_error("X11 event delivery failed");
 }
 
 void X11WindowController::sendMotionEventLocked(int x, int y, int rx, int ry, unsigned int stateMask) const
@@ -318,8 +331,10 @@ void X11WindowController::sendMotionEventLocked(int x, int y, int rx, int ry, un
 	ev.xmotion.is_hint = NotifyNormal;
 	ev.xmotion.same_screen = True;
 
-	XSendEvent(m_display, m_window, True, PointerMotionMask | Button1MotionMask, &ev);
-	XFlush(m_display);
+	X11ErrorGuard guard;
+	const auto sent = XSendEvent(m_display, m_window, True, PointerMotionMask | Button1MotionMask, &ev);
+	XSync(m_display, False);
+	if (!sent || guard.hadError()) throw std::runtime_error("X11 event delivery failed");
 }
 
 void X11WindowController::sendKeyEventLocked(unsigned int keycode, unsigned int stateMask, bool press) const
@@ -340,8 +355,10 @@ void X11WindowController::sendKeyEventLocked(unsigned int keycode, unsigned int 
 	ev.xkey.same_screen = True;
 
 	const long mask = press ? KeyPressMask : KeyReleaseMask;
-	XSendEvent(m_display, m_window, True, mask, &ev);
-	XFlush(m_display);
+	X11ErrorGuard guard;
+	const auto sent = XSendEvent(m_display, m_window, True, mask, &ev);
+	XSync(m_display, False);
+	if (!sent || guard.hadError()) throw std::runtime_error("X11 event delivery failed");
 }
 
 cv::Mat X11WindowController::captureScreen()
@@ -465,7 +482,7 @@ void X11WindowController::click(int x, int y)
 	bool bgMode = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!clientToRootLocked(cx, cy, rx, ry)) return;
+		if (!clientToRootLocked(cx, cy, rx, ry)) throw std::runtime_error("X11 target unavailable");
 		bgMode = useBackgroundSendEventLocked();
 		if (bgMode)
 		{
@@ -474,22 +491,22 @@ void X11WindowController::click(int x, int y)
 		}
 		else
 		{
-			XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime);
-			XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
+			if (!XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime)) throw std::runtime_error("XTest input failed");
+			if (!XTestFakeButtonEvent(m_display, 1, True, CurrentTime)) throw std::runtime_error("XTest input failed");
 			XFlush(m_display);
 		}
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(30, 80) : 30));
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_display) return;
+		if (!m_display) throw std::runtime_error("X11 display unavailable");
 		if (bgMode)
 		{
 			sendButtonEventLocked(cx, cy, rx, ry, false);
 		}
 		else
 		{
-			XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
+			if (!XTestFakeButtonEvent(m_display, 1, False, CurrentTime)) throw std::runtime_error("XTest input failed");
 			XFlush(m_display);
 		}
 	}
@@ -512,7 +529,7 @@ void X11WindowController::longClick(int x, int y, int durationMs)
 	bool bgMode = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!clientToRootLocked(cx, cy, rx, ry)) return;
+		if (!clientToRootLocked(cx, cy, rx, ry)) throw std::runtime_error("X11 target unavailable");
 		bgMode = useBackgroundSendEventLocked();
 		if (bgMode)
 		{
@@ -521,22 +538,22 @@ void X11WindowController::longClick(int x, int y, int durationMs)
 		}
 		else
 		{
-			XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime);
-			XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
+			if (!XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime)) throw std::runtime_error("XTest input failed");
+			if (!XTestFakeButtonEvent(m_display, 1, True, CurrentTime)) throw std::runtime_error("XTest input failed");
 			XFlush(m_display);
 		}
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(dur));
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_display) return;
+		if (!m_display) throw std::runtime_error("X11 display unavailable");
 		if (bgMode)
 		{
 			sendButtonEventLocked(cx, cy, rx, ry, false);
 		}
 		else
 		{
-			XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
+			if (!XTestFakeButtonEvent(m_display, 1, False, CurrentTime)) throw std::runtime_error("XTest input failed");
 			XFlush(m_display);
 		}
 	}
@@ -551,7 +568,7 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!clientToRootLocked(x1, y1, rx1, ry1) || !clientToRootLocked(x2, y2, rx2, ry2))
 		{
-			return;
+			throw std::runtime_error("X11 target or key unavailable");
 		}
 		bgMode = useBackgroundSendEventLocked();
 	}
@@ -579,7 +596,7 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_display) return;
+		if (!m_display) throw std::runtime_error("X11 display unavailable");
 		const auto& p0 = clientPath.front();
 		if (bgMode)
 		{
@@ -588,8 +605,8 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 		}
 		else
 		{
-			XTestFakeMotionEvent(m_display, -1, p0.x + offX, p0.y + offY, CurrentTime);
-			XTestFakeButtonEvent(m_display, 1, True, CurrentTime);
+			if (!XTestFakeMotionEvent(m_display, -1, p0.x + offX, p0.y + offY, CurrentTime)) throw std::runtime_error("XTest input failed");
+			if (!XTestFakeButtonEvent(m_display, 1, True, CurrentTime)) throw std::runtime_error("XTest input failed");
 			XFlush(m_display);
 		}
 	}
@@ -598,7 +615,7 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_display) return;
+		if (!m_display) throw std::runtime_error("X11 display unavailable");
 		const auto& pt = clientPath[i];
 		if (bgMode)
 		{
@@ -606,14 +623,14 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 		}
 		else
 		{
-			XTestFakeMotionEvent(m_display, -1, pt.x + offX, pt.y + offY, CurrentTime);
+			if (!XTestFakeMotionEvent(m_display, -1, pt.x + offX, pt.y + offY, CurrentTime)) throw std::runtime_error("XTest input failed");
 			XFlush(m_display);
 		}
 	}
 
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_display) return;
+		if (!m_display) throw std::runtime_error("X11 display unavailable");
 		const auto& pend = clientPath.back();
 		if (bgMode)
 		{
@@ -621,7 +638,7 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 		}
 		else
 		{
-			XTestFakeButtonEvent(m_display, 1, False, CurrentTime);
+			if (!XTestFakeButtonEvent(m_display, 1, False, CurrentTime)) throw std::runtime_error("XTest input failed");
 			XFlush(m_display);
 		}
 	}
@@ -635,35 +652,43 @@ void X11WindowController::drag(int x1, int y1, int x2, int y2, int durationMs)
 
 void X11WindowController::keyPress(const std::string& key)
 {
-	const std::string symName = mapX11KeysymName(key);
-	if (symName.empty()) return;
+	const bool selectAll = toLowerTrim(key) == "ctrl+a";
+	const std::string symName = selectAll ? "a" : mapX11KeysymName(key);
+	if (symName.empty()) throw std::invalid_argument("Empty key");
 
 	const KeySym sym = XStringToKeysym(symName.c_str());
 	if (sym == NoSymbol)
 	{
 		Logger::warn("x11", "Unknown X11 keysym for key: '" + key + "'");
-		return;
+		throw std::invalid_argument("Unsupported X11 key: " + key);
 	}
 
 	KeyCode kc = 0;
 	bool bgMode = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_display) return;
+		if (!m_display) throw std::runtime_error("X11 display unavailable");
 		kc = XKeysymToKeycode(m_display, sym);
 		if (kc == 0)
 		{
 			Logger::warn("x11", "No X11 keycode mapped for key: '" + key + "'");
-			return;
+			throw std::runtime_error("X11 target or key unavailable");
 		}
 		bgMode = useBackgroundSendEventLocked();
 		if (bgMode)
 		{
-			sendKeyEventLocked(kc, 0, true);
+			sendKeyEventLocked(kc, selectAll ? ControlMask : 0, true);
 		}
 		else
 		{
-			XTestFakeKeyEvent(m_display, kc, True, CurrentTime);
+			if (selectAll && !XTestFakeKeyEvent(m_display, XKeysymToKeycode(m_display, XK_Control_L), True, CurrentTime))
+				throw std::runtime_error("XTest control key failed");
+			if (!XTestFakeKeyEvent(m_display, kc, True, CurrentTime))
+			{
+				if (selectAll) XTestFakeKeyEvent(m_display, XKeysymToKeycode(m_display, XK_Control_L), False, CurrentTime);
+				XFlush(m_display);
+				throw std::runtime_error("XTest input failed");
+			}
 			XFlush(m_display);
 		}
 	}
@@ -672,14 +697,16 @@ void X11WindowController::keyPress(const std::string& key)
 
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_display) return;
+		if (!m_display) throw std::runtime_error("X11 display unavailable");
 		if (bgMode)
 		{
-			sendKeyEventLocked(kc, 0, false);
+			sendKeyEventLocked(kc, selectAll ? ControlMask : 0, false);
 		}
 		else
 		{
-			XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
+			const bool released = XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
+			if (selectAll) XTestFakeKeyEvent(m_display, XKeysymToKeycode(m_display, XK_Control_L), False, CurrentTime);
+			if (!released) throw std::runtime_error("XTest input failed");
 			XFlush(m_display);
 		}
 	}
@@ -689,12 +716,15 @@ void X11WindowController::keyPress(const std::string& key)
 void X11WindowController::inputText(const std::string& text)
 {
 	if (text.empty()) return;
+	for (unsigned char c : text)
+		if (c != '\n' && c != '\t' && (c < 32 || c > 126))
+			throw std::invalid_argument("X11 inputText requires ASCII text");
 
 	KeyCode shiftKc = 0;
 	bool bgMode = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_display) return;
+		if (!m_display) throw std::runtime_error("X11 display unavailable");
 		shiftKc = XKeysymToKeycode(m_display, XK_Shift_L);
 		bgMode = useBackgroundSendEventLocked();
 	}
@@ -725,9 +755,9 @@ void X11WindowController::inputText(const std::string& text)
 
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
-			if (!m_display) return;
+			if (!m_display) throw std::runtime_error("X11 display unavailable");
 			const KeyCode kc = XKeysymToKeycode(m_display, sym);
-			if (kc == 0) continue;
+			if (kc == 0) throw std::runtime_error("Unmapped X11 character");
 
 			if (bgMode)
 			{
@@ -737,17 +767,13 @@ void X11WindowController::inputText(const std::string& text)
 			}
 			else
 			{
-				if (needShift && shiftKc != 0)
-				{
-					XTestFakeKeyEvent(m_display, shiftKc, True, CurrentTime);
-				}
-				XTestFakeKeyEvent(m_display, kc, True, CurrentTime);
-				XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
-				if (needShift && shiftKc != 0)
-				{
-					XTestFakeKeyEvent(m_display, shiftKc, False, CurrentTime);
-				}
+				if (needShift && (!shiftKc || !XTestFakeKeyEvent(m_display, shiftKc, True, CurrentTime)))
+					throw std::runtime_error("XTest shift key failed");
+				const bool sent = XTestFakeKeyEvent(m_display, kc, True, CurrentTime)
+					&& XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
+				const bool released = !needShift || XTestFakeKeyEvent(m_display, shiftKc, False, CurrentTime);
 				XFlush(m_display);
+				if (!sent || !released) throw std::runtime_error("XTest input failed");
 			}
 		}
 

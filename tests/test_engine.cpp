@@ -1,5 +1,8 @@
 #include <atomic>
 #include <cassert>
+#ifdef NDEBUG
+#error "ase_tests requires active assertions"
+#endif
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -18,6 +21,8 @@
 
 #include "ase/ActionRegistry.hpp"
 #include "ase/ControllerFactory.hpp"
+#include "ase/CachedController.hpp"
+#include "ase/PaddleOcrClient.hpp"
 #include "ase/EventBus.hpp"
 #include "ase/FrameCache.hpp"
 #include "ase/IController.hpp"
@@ -47,7 +52,8 @@ public:
 	}
 
 	std::string backendName() const override { return "mock"; }
-	bool isConnected() const override { return true; }
+	bool connected = true;
+	bool isConnected() const override { return connected; }
 	cv::Mat captureScreen() override
 	{
 		if (onCapture) return onCapture();
@@ -80,11 +86,15 @@ class MockOcrEngine : public ase::IOcrEngine
 {
 public:
 	std::vector<ase::OcrResult> cannedResults;
+	int calls = 0;
+	bool fail = false;
 
 	bool ensureReady() override { return true; }
 	bool isReady() const override { return true; }
 	std::vector<ase::OcrResult> recognize(const cv::Mat&, const std::string&) override
 	{
+		++calls;
+		if (fail) throw std::runtime_error("transport failure");
 		return cannedResults;
 	}
 };
@@ -183,7 +193,8 @@ void testAlphaMaskTemplateMatch()
 	cv::circle(rgbaTpl, cv::Point(20, 20), 8, cv::Scalar(240, 40, 40, 255), cv::FILLED);
 
 	const auto tmpPath = std::filesystem::temp_directory_path() / "ase_test_alpha_tpl.png";
-	assert(cv::imwrite(tmpPath.string(), rgbaTpl));
+	const bool wroteTemplate = cv::imwrite(tmpPath.string(), rgbaTpl);
+	assert(wroteTemplate);
 
 	ase::VisionEngine vision;
 	ase::TemplateMatchOptions opts;
@@ -898,12 +909,211 @@ void testMultiInstanceIsolationAndInterruptibleSleep()
 	std::cout << "[PASS] testMultiInstanceIsolationAndInterruptibleSleep\n";
 }
 
+using Json = nlohmann::json;
+
+Json singleStep(const Json& step, int limit = 10)
+{
+	return { {"entry", "start"}, {"maxIterations", limit}, {"steps", {{"start", step}}} };
+}
+
+void testStopAndLostTarget()
+{
+	const std::string key = "stop-input";
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	ase::InstanceConfig config;
+	config.saveFailureSnapshots = false;
+	ase::TaskEngine engine(ctrl, config, key);
+	auto repeat = singleStep({
+		{"action", "click"}, {"repeat", 5}, {"repeatIntervalMs", 0},
+		{"recognizer", {{"type", "direct"}, {"x", 10}, {"y", 20}}}
+	});
+	ctrl->onClick = [&](int, int) { ase::TaskControl::requestStop(key); };
+	assert(!engine.runTaskJson(repeat));
+	assert(ctrl->clicks.size() == 1);
+	ase::TaskControl::resetStop(key);
+	ctrl->clicks.clear();
+	ctrl->onClick = nullptr;
+	ctrl->onCapture = [&] {
+		ase::TaskControl::requestStop(key);
+		return ctrl->frame.clone();
+	};
+	assert(!engine.runTaskJson(singleStep({{"action", "click"}, {"recognizer", {{"type", "color"}}}})));
+	assert(ctrl->clicks.empty());
+	ase::TaskControl::resetStop(key);
+	ctrl->onCapture = nullptr;
+	ctrl->connected = false;
+	assert(!engine.runTaskJson(repeat));
+	assert(ctrl->clicks.empty());
+	assert(!engine.runTaskJson(singleStep({{"action", "keyPress"}, {"key", "a"}})));
+	assert(ctrl->keysPressed.empty());
+	std::cout << "[PASS] testStopAndLostTarget\n";
+}
+
+void testFailureRoutingAndIterationLimits()
+{
+	using namespace ase;
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	ActionRegistry registry;
+	int attempts = 0;
+	registry.registerAction("fail", [&](auto&, const auto&) {
+		++attempts;
+		return ActionResult::failed();
+	});
+	TaskEngine engine(ctrl, cfg, "routes", nullptr, &registry);
+	assert(engine.runTaskJson(singleStep({{"action", "noop"}}, 1)));
+	assert(!engine.runTaskJson(singleStep({{"action", "fail"}, {"retries", 0}}, 3)));
+	assert(attempts == 1);
+	assert(!engine.runTaskJson(singleStep({{"action", "fail"}, {"next", 42}}, 1)));
+	assert(attempts == 1);
+	auto task = singleStep({{"action", "fail"}, {"onTimeout", "timeout"}, {"onFailure", "failure"}}, 2);
+	for (auto name : {"timeout", "failure"})
+		task["steps"][name] = {{"action", "setVar"}, {"key", "route"}, {"value", name}};
+	assert(engine.runTaskJson(task));
+	assert(engine.context().state()["route"] == "failure");
+	auto& step = task["steps"]["start"];
+	step["action"] = "waitFor";
+	step["recognizer"] = {{"type", "color"}, {"minRatio", 2.0}};
+	assert(engine.runTaskJson(task));
+	assert(engine.context().state()["route"] == "timeout");
+	task["vars"] = {{"a", "$vars.b"}, {"b", "$vars.a"}};
+	step["recognizer"] = "$vars.a";
+	assert(!engine.runTaskJson(task));
+	std::cout << "[PASS] testFailureRoutingAndIterationLimits\n";
+}
+
+void testRecognitionErrorsAreNotAbsence()
+{
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	ase::InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	ase::OcrClientOptions opts;
+	opts.autoStart = false;
+	opts.host = "invalid-address";
+	ase::TaskEngine offline(ctrl, cfg, "offline", std::make_shared<ase::PaddleOcrClient>(opts));
+	auto task = singleStep({{"action", "waitVanish"}, {"recognizer", {{"type", "ocr"}, {"text", "OK"}}}});
+	assert(!offline.runTaskJson(task));
+	ase::TaskEngine online(ctrl, cfg, "online", std::make_shared<MockOcrEngine>());
+	assert(online.runTaskJson(task));
+	auto& rec = task["steps"]["start"]["recognizer"];
+	rec["roi"] = {{"x", 999}, {"y", 999}, {"w", 20}, {"h", 20}};
+	assert(!online.runTaskJson(task));
+	rec = {{"type", "template"}, {"template", "missing-for-test.png"}};
+	assert(!online.runTaskJson(task));
+	std::cout << "[PASS] testRecognitionErrorsAreNotAbsence\n";
+}
+
+void testInputInvalidatesCapture()
+{
+	auto inner = std::make_unique<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	auto* mock = inner.get();
+	mock->onClick = [mock](int, int) { mock->frame.setTo(cv::Scalar::all(255)); };
+	ase::CachedController cached(std::move(inner), "invalidation", 60000);
+	assert(cv::mean(cached.captureScreen())[0] == 0);
+	cached.click(20, 30);
+	assert(cv::mean(cached.captureScreen())[0] == 255);
+	std::cout << "[PASS] testInputInvalidatesCapture\n";
+}
+
+void testWatchdogDefaultsAndFailure()
+{
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	ase::InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	int attempts = 0;
+	ase::ActionRegistry registry;
+	registry.registerAction("failedRecovery", [&](auto&, const auto&) {
+		++attempts;
+		return ase::ActionResult::failed();
+	});
+	ase::TaskEngine engine(ctrl, cfg, "watchdog", nullptr, &registry);
+	auto task = singleStep({{"action", "noop"}, {"next", "end"}}, 2);
+	task["steps"]["end"] = {{"action", "noop"}};
+	task["defaults"] = {{"watchdogIntervalSteps", 1}};
+	task["watchdogs"] = Json::array({{
+		{"action", "failedRecovery"}, {"recognizer", {{"type", "direct"}, {"x", 5}, {"y", 6}}}
+	}});
+	assert(engine.runTaskJson(task));
+	assert(attempts == 1);
+	std::cout << "[PASS] testWatchdogDefaultsAndFailure\n";
+}
+
+void testOcrCache()
+{
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(16, 16, CV_8UC3));
+	auto ocr = std::make_shared<MockOcrEngine>();
+	ase::TaskEngine engine(ctrl, {}, "cache", ocr);
+	auto& ctx = engine.context();
+	auto image = ctrl->frame(cv::Rect(1, 1, 5, 5));
+	ctx.recognizeText(image, "a");
+	ctx.recognizeText(image.clone(), "a");
+	assert(ocr->calls == 1);
+	ctrl->frame.at<cv::Vec3b>(1, 1)[0] = 1;
+	ctx.recognizeText(image, "a");
+	ctx.recognizeText(image, "b");
+	assert(ocr->calls == 3);
+	ocr->fail = true;
+	try { ctx.recognizeText(image, "c"); assert(false); } catch (const std::runtime_error&) {}
+	ocr->fail = false;
+	ctx.recognizeText(image, "c");
+	assert(ocr->calls == 5);
+	std::cout << "[PASS] testOcrCache\n";
+}
+
+void testRetryPolicyAndPersistentWatchdog()
+{
+	using namespace ase;
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	int attempts = 0;
+	ActionRegistry registry;
+	registry.registerAction("fail", [&](auto&, const auto&) {
+		++attempts;
+		return ActionResult::failed();
+	});
+	TaskEngine engine(ctrl, cfg, "policy", nullptr, &registry);
+	std::vector<std::string> delays;
+	EventBus::setCallback("policy", [&](const StepEvent& event) {
+		if (event.type == "step_retry") delays.push_back(event.message);
+	});
+	auto task = singleStep({{"action", "fail"}, {"onFailure", "end"}}, 2);
+	task["steps"]["end"] = {{"action", "noop"}};
+	task["vars"] = {{"n", 3}};
+	task["defaults"] = {{"retries", "$vars.n"}, {"retryDelayMs", 2}, {"retryBackoff", 2},
+		{"maxRetryDelayMs", 3}, {"watchdogIntervalSteps", 1}};
+	assert(engine.runTaskJson(task));
+	assert(attempts == 4 && delays == std::vector<std::string>({"2 ms", "3 ms", "3 ms"}));
+	EventBus::clearCallback("policy");
+	task["steps"]["start"]["retries"] = 0;
+	task["watchdogs"] = Json::array({{
+		{"action", "click"}, {"cooldownMs", 0},
+		{"recognizer", {{"type", "direct"}, {"x", 10}, {"y", 10}}}
+	}});
+	attempts = 0;
+	assert(engine.runTaskJson(task));
+	assert(attempts == 2 && ctrl->clicks.size() == 2);
+	task["watchdogs"][0]["maxTriggers"] = 1;
+	assert(engine.runTaskJson(task));
+	assert(attempts == 4 && ctrl->clicks.size() == 3);
+	task["watchdogs"][0]["next"] = "redirect";
+	task["steps"]["redirect"] = {{"action", "setVar"}, {"key", "visited"}, {"value", true}};
+	assert(engine.runTaskJson(task));
+	assert(attempts == 5 && engine.context().state()["visited"] == true);
+	task["watchdogs"][0]["action"] = "stop";
+	task["watchdogs"][0]["success"] = false;
+	assert(!engine.runTaskJson(task));
+	assert(attempts == 6);
+	std::cout << "[PASS] testRetryPolicyAndPersistentWatchdog\n";
+}
+
 void testProjectJsonFilesValid()
 {
-	for (const char* path : { "configs/config.json", "tasks/start.json", "tasks/JieJieKa.json" })
+	for (const char* path : { "configs/config.example.json", "tasks/self_check.json", "tasks/start.json", "tasks/JieJieKa.json" })
 	{
 		std::ifstream f(path, std::ios::binary);
-		if (!f.is_open()) continue; // Allow running test binary from build/ directory
+		assert(f.is_open());
 		auto j = nlohmann::json::parse(f);
 		assert(j.is_object());
 	}
@@ -924,6 +1134,13 @@ int main()
 	testPauseResumeAndStopWakeup();
 	testStepApiAndRetriesOnTimeout();
 	testMultiInstanceIsolationAndInterruptibleSleep();
+	testStopAndLostTarget();
+	testFailureRoutingAndIterationLimits();
+	testRecognitionErrorsAreNotAbsence();
+	testInputInvalidatesCapture();
+	testWatchdogDefaultsAndFailure();
+	testOcrCache();
+	testRetryPolicyAndPersistentWatchdog();
 	testProjectJsonFilesValid();
 	std::cout << "All AutoScriptEngine tests passed!\n";
 	return 0;

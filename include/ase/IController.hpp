@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <stdexcept>
 
 #include <opencv2/core.hpp>
 
@@ -16,6 +17,7 @@ public:
 	virtual bool isConnected() const = 0;
 
 	virtual cv::Mat captureScreen() = 0;
+	// Input methods must throw on disconnect, unsupported input or dispatch failure.
 	virtual void click(int x, int y) = 0;
 	virtual void doubleClick(int x, int y) = 0;
 	virtual void longClick(int x, int y, int durationMs = 1000) = 0;
@@ -23,8 +25,8 @@ public:
 	virtual void drag(int x1, int y1, int x2, int y2, int durationMs = 500) = 0;
 
 	// Keyboard & text input (cross-platform: ADB keyevent/text, Win32 VK, Linux XTest/ydotool)
-	virtual void keyPress(const std::string& /*key*/) {}
-	virtual void inputText(const std::string& /*text*/) {}
+	virtual void keyPress(const std::string& /*key*/) { throw std::runtime_error("Keyboard unsupported"); }
+	virtual void inputText(const std::string& /*text*/) { throw std::runtime_error("Text input unsupported"); }
 
 	virtual cv::Size screenSize() = 0;
 	int screenWidth() { return screenSize().width; }

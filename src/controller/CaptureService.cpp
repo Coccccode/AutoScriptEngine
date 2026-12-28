@@ -23,7 +23,15 @@ void CaptureService::start(CachedController* controller, int fps)
 
 	const int clampedFps = std::max(1, std::min(60, fps));
 	m_running.store(true);
-	m_thread = std::thread(&CaptureService::loop, this, controller, clampedFps);
+	try
+	{
+		m_thread = std::thread(&CaptureService::loop, this, controller, clampedFps);
+	}
+	catch (...)
+	{
+		m_running.store(false);
+		throw;
+	}
 }
 
 void CaptureService::stop()
@@ -63,11 +71,12 @@ void CaptureService::loop(CachedController* controller, int fps)
 		}
 		catch (const std::exception& ex)
 		{
-			Logger::error(controller->cacheKey(), std::string("Capture thread error: ") + ex.what());
+			// Joining this worker must not require the Python GIL.
+			Logger::error("capture", controller->cacheKey() + ": " + ex.what());
 		}
 		catch (...)
 		{
-			Logger::error(controller->cacheKey(), "Capture thread unknown exception");
+			Logger::error("capture", controller->cacheKey() + ": unknown capture error");
 		}
 
 		nextTick += interval;

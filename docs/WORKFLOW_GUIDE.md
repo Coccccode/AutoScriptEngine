@@ -68,10 +68,14 @@
 - `enabled` (`true`)：设为 `false` 时跳过本步直接走 `next`
 - `timeoutMs` / `intervalMs`：覆盖 `defaults` 中的识别超时与轮询间隔
 - `beforeDelayMs` / `afterDelayMs`：执行前/后可打断延时（毫秒）
-- `retries` (`0`) / `retryDelayMs` (`300`)：失败时本步自动重试次数
-- `next`：成功后候选下一步列表（按顺序尝试）
-- `onTimeout` / `onFailure`：超时或失败时跳转的兜底步骤列表
+- `retries` (`0`) / `retryDelayMs` (`0`)：失败时本步自动重试次数
+- `next`：成功后按顺序尝试候选步骤。所有候选失败后结束任务。如需轮询，请显式设置跳转和重试上限。
+- `onTimeout` / `onFailure`：识别超时优先走前者，其他失败走后者。未配置超时分支时可使用失败分支。
 - `tags`：步骤分类标签数组
+
+模板丢失、OCR 不可用和 ROI 越界会报告失败。反向识别和等待消失仅在有效识别返回未命中时成功。暂停后已过期的目标不会直接用于输入，必要时可配置单步重试。停止信号阻止后续输入，已经送入操作系统的命令无法撤回。
+
+Watchdog 通过 defaults.watchdogIntervalSteps 设置巡检间隔，默认每 5 步检查。兼容旧版根级同名字段，根级优先。处理动作失败时不报告恢复成功。
 
 ### 18 种内置动作
 | `action` | 关键参数 / 字段 | 说明 |
@@ -140,3 +144,31 @@ def register(engine):
   python3 tools/validate_tasks.py
   ```
 - 在 PySide6 主界面点击顶部 **「流程编辑器」** 可直接可视化查看节点连线、拖拽排版、表单编辑步骤/识别器/Watchdog，并一键导入主界面预览画布上框选的 ROI。
+
+## 断点和重试
+
+选中节点按 F9，或右键添加断点。红点表示已设置，断点 ID 保存到任务根级 `breakpoints` 数组。编辑器中的“调试”会先保存到 tasks 目录、校验，再回到主窗口启动当前实例。主窗口也可直接调试已保存任务。调试会实际执行动作，建议先用 self_check.json 熟悉操作。
+
+- 入口和断点在步骤动作执行前暂停。F10 运行到下一个步骤尝试，包含重试和进入子任务。F5 继续到下一个断点，也可在运行时手动暂停。停止会唤醒已暂停的任务。
+- 将鼠标悬停在暂停的步骤上可查看当时的用户变量。按 ID 设置的断点只匹配顶层流程。普通运行、队列、定时任务和 CLI 自动运行均忽略断点。
+- Python 可调用 `run_task(path, config, breakpoints=["check"], pause_on_entry=True)`，在其他线程中用 `step_task(config)`、`resume_task(config)`、`request_stop(config)` 控制。事件 `step_paused` 附带变量，`step_retry` 附带下一次尝试序号和延时。
+
+任务 defaults 与单步均支持以下重试配置，单步优先。显式设置 retries 为 0 可取消继承的重试次数。
+
+```json
+{
+  "defaults": {
+    "retries": 3,
+    "retryDelayMs": 200,
+    "retryBackoff": 2,
+    "maxRetryDelayMs": 500,
+    "watchdogIntervalSteps": 5
+  }
+}
+```
+
+此例最多执行 4 次，三次等待依次为 200、400、500 毫秒。默认不重试，倍率默认为 1，延时上限默认为 60000 毫秒。重试上限为 1000 次。输入、支付或消耗资源等有副作用的步骤需要单独评估能否重复执行。
+
+Watchdog 的 maxTriggers 限制单次任务内的触发次数，默认 0 表示不限。周期扫描后继续当前步骤，步骤失败后恢复成功可额外尝试一次。成功处理后若声明 next 则直接跳转，stop 动作立即结束本次流程。将 watchdogIntervalSteps 设为 0 可关闭周期扫描，保留失败时扫描。
+
+OCR 按执行上下文、像素内容和 OCR 配置复用结果，最多缓存 4 张图，图像总量不超过 8 MiB，1 秒过期。有效空结果可复用，服务错误不会缓存。实例配置 ocr.timeoutMs 可设为 100 至 120000 毫秒，默认 10000 毫秒，用于套接字收发，不含 OCR 服务冷启动时间。

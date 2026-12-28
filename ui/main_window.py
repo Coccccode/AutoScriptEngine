@@ -11,7 +11,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QPoint, QTimer, Qt, Signal
 from PySide6.QtGui import (
@@ -146,6 +146,7 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._minimize_to_tray = False
         self._closing = False
+        self._workers: list[threading.Thread] = []
 
         self.signals = UiSignals(self)
         self.signals.log_received.connect(self._on_log_received)
@@ -181,12 +182,18 @@ class MainWindow(QMainWindow):
 
         loaded_plugins = load_plugins()
 
-        # Auto-discover ALL existing configs/config.json and configs/config_instance_*.json
+        # Import legacy profiles once, then use the selected profile directory.
         discovered = InstanceState.discover_all()
         for name, cfg_path in discovered:
-            state = self._create_instance(name, cfg_path)
+            try:
+                state = self._create_instance(name, cfg_path)
+            except (OSError, ValueError) as exc:
+                self._append_log(f"[ERROR] 已跳过无效配置 {cfg_path}: {exc}")
+                continue
             self.schedule_manager.set_schedule(state.name, state.schedule)
-        self.active_instance_name = discovered[0][0]
+        if not self.instances:
+            raise ValueError(f"没有可用的实例配置，请检查 {discovered[0][1].parent}，原文件已保留。")
+        self.active_instance_name = next(iter(self.instances))
         self._rebuild_pill_bar()
 
         self.runtime_timer = QTimer(self)
@@ -202,8 +209,8 @@ class MainWindow(QMainWindow):
             self._append_log(f"[INFO] 引擎已加载，可用后端: {', '.join(supported_backends())}")
         if loaded_plugins:
             self._append_log(f"[INFO] 已加载插件: {', '.join(loaded_plugins)}")
-        if len(discovered) > 1:
-            self._append_log(f"[INFO] 已自动加载 {len(discovered)} 个实例配置")
+        if len(self.instances) > 1:
+            self._append_log(f"[INFO] 已自动加载 {len(self.instances)} 个实例配置")
 
         QTimer.singleShot(0, self._finish_startup)
 
@@ -369,7 +376,16 @@ class MainWindow(QMainWindow):
         self.stop_btn.clicked.connect(self._stop_task)
 
         tb.addWidget(self.start_btn)
+        self.debug_btn = QPushButton("调试")
+        self.debug_btn.setToolTip("入口暂停，继续运行到下一断点")
+        self.debug_btn.clicked.connect(lambda: self._start_task(debug=True))
+        tb.addWidget(self.debug_btn)
         tb.addWidget(self.pause_btn)
+        self.pause_btn.setToolTip("暂停或继续 (F5)")
+        self.step_btn = QPushButton("单步 F10")
+        self.step_btn.setShortcut("F10")
+        self.step_btn.clicked.connect(self._step_once)
+        tb.addWidget(self.step_btn)
         tb.addWidget(self.stop_btn)
         main_layout.addWidget(top_bar)
 
@@ -765,6 +781,7 @@ class MainWindow(QMainWindow):
             self.playlist_runner.stop(name)
         if state.bridge.is_running():
             state.bridge.stop()
+        state.bridge.join()
         if engine is not None and hasattr(engine, "stop_capture"):
             try:
                 engine.stop_capture(str(state.config_path))
@@ -824,7 +841,10 @@ class MainWindow(QMainWindow):
         if name not in self.instances or name == self.active_instance_name:
             return
         if self.active_instance_name in self.instances:
-            self.instances[self.active_instance_name].save_config()
+            try:
+                self.instances[self.active_instance_name].save_config()
+            except (OSError, ValueError) as exc:
+                self._append_log(f"[ERROR] 保存配置失败: {exc}", instance=self.active_instance_name)
         self.active_instance_name = name
         self.instance_title.setText(name)
         self._sync_instance_ui()
@@ -919,10 +939,13 @@ class MainWindow(QMainWindow):
         running = item.bridge.is_running() or self.playlist_runner.is_running(item.name)
         paused = item.paused or item.bridge.is_paused()
         self.start_btn.setEnabled(not running)
+        self.debug_btn.setEnabled(not running)
+        self.step_btn.setEnabled(item.bridge.is_running() and paused)
         self.run_from_step_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self.pause_btn.setEnabled(item.bridge.is_running())
         self.pause_btn.setText("继续" if paused else "暂停")
+        self.pause_btn.setShortcut("F5")
         set_button_style(self.pause_btn, "success" if paused else "warning")
         self.playlist_status_label.setText(self.playlist_runner.status_text(item.name))
 
@@ -956,6 +979,9 @@ class MainWindow(QMainWindow):
         selected = self._active().task_file
         if selected in files:
             self.task_combo.setCurrentText(selected)
+        elif selected:
+            self.task_combo.setCurrentIndex(-1)
+            self._append_log(f"[WARN] 找不到任务文件 {selected}，保留原选择", instance=self.active_instance_name)
         elif files:
             self.task_combo.setCurrentIndex(0)
         self.task_combo.blockSignals(False)
@@ -1048,18 +1074,21 @@ class MainWindow(QMainWindow):
         steps = item.task_data.get("steps") if isinstance(item.task_data, dict) else {}
         step_def = steps.get(step_id, {}) if isinstance(steps, dict) else {}
         base = self._step_base_label(step_id, step_def)
+        if isinstance(item.task_data.get("breakpoints"), list) and step_id in item.task_data["breakpoints"]:
+            base = "● " + base
         info = item.step_statuses.get(step_id)
         palette = get_palette(self._theme_name)
 
         if not info:
+            li.setToolTip("")
             li.setText(base)
             li.setBackground(QBrush())
             li.setForeground(QBrush(QColor(palette["step_idle_fg"])))
             return
 
         status = info.get("status", "idle")
-        if status == "running":
-            li.setText(f"▶ {base}")
+        if status in ("running", "paused"):
+            li.setText(("Ⅱ " if status == "paused" else "▶ ") + base)
             li.setBackground(QBrush(QColor(palette["step_running_bg"])))
             li.setForeground(QBrush(QColor(palette["step_running_fg"])))
         elif status == "matched":
@@ -1126,7 +1155,7 @@ class MainWindow(QMainWindow):
             if not self._closing:
                 self.signals.devices_refreshed.emit(devices)
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_worker(worker)
 
     def _on_devices_refreshed(self, devices: list[dict[str, Any]]) -> None:
         self._scanning_devices = False
@@ -1176,7 +1205,10 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(item.config, self)
         if dlg.exec() != QDialog.Accepted:
             return
-        item.config.update(dlg.values())
+        values = dlg.values()
+        if any(item.config.get(k) != values[k] for k in ("controlMode", "windowName", "targetWindowName", "deviceSerial")):
+            item.device = None
+        item.config.update(values)
         item.save_config()
         self._sync_device_labels()
         self._append_log("[INFO] 实例设置已更新", instance=item.name)
@@ -1197,6 +1229,8 @@ class MainWindow(QMainWindow):
         )
         dlg.task_saved.connect(self._on_workflow_saved)
         dlg.exec()
+        if dlg.debug_requested:
+            self._start_task(debug=True)
 
     def _on_workflow_saved(self, filename: str) -> None:
         item = self._active()
@@ -1254,28 +1288,50 @@ class MainWindow(QMainWindow):
             )
         return None
 
+    def _save_for_run(self, item: InstanceState) -> bool:
+        try:
+            item.save_config()
+            return True
+        except (OSError, ValueError) as exc:
+            self._append_log(f"[ERROR] 已阻止运行: {exc}", instance=item.name)
+            return False
+
     def _toggle_preview(self) -> None:
         item = self._active()
         if item.preview_running:
             item.preview_running = False
-            if engine is not None and not item.bridge.is_running():
+            if engine is not None:
                 engine.stop_capture(str(item.config_path))
             self._sync_preview_button()
             return
 
-        item.save_config()
+        if not self._save_for_run(item):
+            return
         if engine is not None:
-            engine.start_capture(str(item.config_path), int(item.config.get("captureFps", 30)))
+            try:
+                engine.start_capture(str(item.config_path), int(item.config.get("captureFps", 30)))
+            except Exception as exc:
+                self._append_log(f"[ERROR] 预览启动失败: {exc}", instance=item.name)
+                return
         item.preview_running = True
         self._sync_preview_button()
-        self._schedule_preview_tick(item.name)
+        item.preview_generation += 1
+        self._schedule_preview_tick(item, item.preview_generation)
 
-    def _schedule_preview_tick(self, instance_name: str) -> None:
-        item = self.instances.get(instance_name)
-        if not item or not item.preview_running:
+    def _schedule_preview_tick(self, item: InstanceState, generation: int) -> None:
+        if (self.instances.get(item.name) is not item or not item.preview_running
+                or generation != item.preview_generation or self._closing):
             return
-        self._preview_once(instance_name)
-        QTimer.singleShot(500, lambda n=instance_name: self._schedule_preview_tick(n))
+        self._preview_once(item.name)
+        QTimer.singleShot(500, lambda: self._schedule_preview_tick(item, generation))
+
+    def _start_worker(self, target: Callable[[], None]) -> None:
+        if self._closing:
+            return
+        self._workers = [w for w in self._workers if w.is_alive()]
+        worker = threading.Thread(target=target, daemon=True)
+        self._workers.append(worker)
+        worker.start()
 
     def _preview_once(self, instance_name: str | None = None) -> None:
         name = instance_name or self.active_instance_name
@@ -1293,9 +1349,9 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 err = exc
             if not self._closing:
-                self.signals.preview_ready.emit(name, data, err)
+                self.signals.preview_ready.emit(item.name, data, err)
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_worker(worker)
 
     def _on_preview_ready(self, name: str, data: object, error: object) -> None:
         item = self.instances.get(name)
@@ -1393,16 +1449,25 @@ class MainWindow(QMainWindow):
     # Task execution, pause/resume, run-from-step, test-step, playlist, schedule
     # =========================================================================
 
-    def _start_task(self, entry: str | bool = "") -> None:
+    def _start_task(self, entry: str | bool = "", *, debug: bool = False) -> None:
         item = self._active()
         if not item.task_file:
             QMessageBox.warning(self, "未选择任务", "请先选择一个任务 JSON 文件。")
             return
         entry_str = entry if isinstance(entry, str) else ""
-        self._launch_single_task(item, item.task_file, entry=entry_str)
+        self._launch_single_task(item, item.task_file, entry=entry_str, debug=debug)
 
-    def _launch_single_task(self, item: InstanceState, task_file: str, entry: str = "") -> None:
-        item.save_config()
+    def _launch_single_task(self, item: InstanceState, task_file: str, entry: str = "", *, debug: bool = False) -> None:
+        if item.bridge.is_running() or self.playlist_runner.is_running(item.name):
+            self._append_log("[WARN] 实例忙，未启动新任务", instance=item.name)
+            return
+        if debug:
+            ok, errors, _ = validate_task(TASKS_DIR / task_file)
+            if not ok:
+                QMessageBox.warning(self, "调试前请修复任务", "\n".join(errors))
+                return
+        if not self._save_for_run(item):
+            return
         item.step_statuses.clear()
         item.current_step = ""
         item.paused = False
@@ -1410,7 +1475,7 @@ class MainWindow(QMainWindow):
             self._apply_all_step_styles()
         try:
             item.started_at = datetime.now()
-            item.bridge.start(TASKS_DIR / task_file, entry=entry)
+            item.bridge.start(TASKS_DIR / task_file, entry=entry, debug=debug)
             suffix = f" (入口: {entry})" if entry else ""
             self._append_log(f"[INFO] 启动任务: {task_file}{suffix}", instance=item.name)
             self._sync_execution_buttons()
@@ -1425,7 +1490,8 @@ class MainWindow(QMainWindow):
         if not item.playlist:
             QMessageBox.warning(self, "队列为空", "请先在任务队列中添加至少一个任务文件。")
             return
-        item.save_config()
+        if not self._save_for_run(item):
+            return
         item.started_at = datetime.now()
         item.paused = False
 
@@ -1450,6 +1516,13 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             item.started_at = None
             QMessageBox.critical(self, "启动队列失败", str(exc))
+
+    def _step_once(self) -> None:
+        item = self._active()
+        if item.bridge.step_once():
+            item.paused = False
+            self._sync_execution_buttons()
+            self._rebuild_pill_bar()
 
     def _toggle_pause_task(self) -> None:
         item = self._active()
@@ -1503,20 +1576,20 @@ class MainWindow(QMainWindow):
             return
 
         step_dict = dict(steps[step_id])
-        item.save_config()
+        if not self._save_for_run(item):
+            return
         self.test_step_btn.setEnabled(False)
         self._append_log(f"[INFO] 正在测试步骤: {step_id} ...", instance=item.name)
         vars_dict = item.task_data.get("vars") if isinstance(item.task_data.get("vars"), dict) else {}
 
-        inst_name = item.name
         cfg_path = item.config_path
 
         def worker() -> None:
             res = test_step(cfg_path, step_dict, vars_dict)
             if not self._closing:
-                self.signals.test_step_finished.emit(inst_name, step_id, res)
+                self.signals.test_step_finished.emit(item.name, step_id, res)
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_worker(worker)
 
     def _on_test_step_finished(self, instance_name: str, step_id: str, result: dict[str, Any]) -> None:
         self.test_step_btn.setEnabled(True)
@@ -1612,7 +1685,25 @@ class MainWindow(QMainWindow):
         message = str(ev.get("message") or "")
         bounds = ev.get("bounds")
 
-        if ev_type == "step_started" and step_id:
+        if ev_type == "step_paused" and step_id:
+            item.current_step = step_id
+            item.paused = item.bridge.is_paused()
+            item.step_statuses[step_id] = {"status": "paused"}
+            self._append_log(f"[DEBUG] 暂停于 {step_id} · 第 {ev.get('attempt', 1)} 次尝试", instance=instance_name)
+            if instance_name == self.active_instance_name:
+                self._sync_execution_buttons()
+                if step_id in self._step_items:
+                    self.task_steps.setCurrentItem(self._step_items[step_id])
+                    variables = json.dumps(ev.get("variables", {}), indent=2, ensure_ascii=False)
+                    self._step_items[step_id].setToolTip("暂停时的变量\n" + variables[:4096])
+            self._rebuild_pill_bar()
+        elif ev_type == "step_retry":
+            self._append_log(f"[RETRY] {step_id} · {message} 后第 {ev.get('attempt')} 次尝试", instance=instance_name)
+        elif ev_type == "watchdog_triggered":
+            result = "已处理" if ev.get("ok") else "处理失败"
+            self._append_log(f"[Watchdog] {step_id} · {result} {message}", instance=instance_name)
+            return
+        elif ev_type == "step_started" and step_id:
             item.current_step = step_id
             item.step_statuses[step_id] = {"status": "running"}
         elif ev_type == "step_matched" and step_id:
@@ -1634,7 +1725,7 @@ class MainWindow(QMainWindow):
                 ]
                 if instance_name == self.active_instance_name:
                     self.preview_canvas.set_overlays(item.overlays)
-        elif ev_type in ("step_failed", "watchdog_triggered") and step_id:
+        elif ev_type == "step_failed" and step_id:
             item.step_statuses[step_id] = {
                 "status": "failed",
                 "message": message or ev_type,
@@ -1863,8 +1954,8 @@ class MainWindow(QMainWindow):
             item.preview_running = False
             try:
                 item.save_config()
-            except Exception:
-                pass
+            except (OSError, ValueError) as exc:
+                self._append_log(f"[ERROR] 已保留原配置: {exc}", instance=item.name)
             if item.bridge.is_running():
                 item.bridge.stop()
             if engine is not None and hasattr(engine, "stop_capture"):
@@ -1872,6 +1963,12 @@ class MainWindow(QMainWindow):
                     engine.stop_capture(str(item.config_path))
                 except Exception:
                     pass
+
+        for item in self.instances.values():
+            item.bridge.join()
+        for worker in self._workers:
+            worker.join()
+        self._workers.clear()
 
         if self.tray_icon is not None:
             self.tray_icon.hide()
@@ -1889,7 +1986,11 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("AutoScriptEngine")
     apply_theme(app, "dark")
-    win = MainWindow()
+    try:
+        win = MainWindow()
+    except (OSError, ValueError) as exc:
+        QMessageBox.critical(None, "加载配置失败", str(exc))
+        return
     win.show()
     sys.exit(app.exec())
 

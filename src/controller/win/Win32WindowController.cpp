@@ -361,6 +361,8 @@ bool Win32WindowController::setStealthBackground(bool enable)
 
 void Win32WindowController::resolveWindows()
 {
+	m_topHwnd = nullptr;
+	m_targetHwnd = nullptr;
 	if (m_config.windowHandle != 0)
 	{
 		HWND candidate = reinterpret_cast<HWND>(static_cast<uintptr_t>(m_config.windowHandle));
@@ -381,17 +383,12 @@ void Win32WindowController::resolveWindows()
 	if (m_config.targetWindowHandle != 0)
 	{
 		HWND candidate = reinterpret_cast<HWND>(static_cast<uintptr_t>(m_config.targetWindowHandle));
-		if (IsWindow(candidate))
-		{
-			m_targetHwnd = candidate;
-		}
+		m_targetHwnd = IsWindow(candidate) && m_topHwnd &&
+			(candidate == m_topHwnd || IsChild(m_topHwnd, candidate)) ? candidate : nullptr;
 	}
 	else if (m_topHwnd && !m_config.targetWindowClass.empty())
 	{
-		if (HWND child = findDescendant(m_topHwnd, utf8ToWide(m_config.targetWindowClass)))
-		{
-			m_targetHwnd = child;
-		}
+		m_targetHwnd = findDescendant(m_topHwnd, utf8ToWide(m_config.targetWindowClass));
 	}
 }
 
@@ -399,11 +396,13 @@ void Win32WindowController::dispatchWindowMessage(UINT msg, WPARAM wParam, LPARA
 {
 	if (m_config.inputMode == "post_message")
 	{
-		PostMessageW(m_targetHwnd, msg, wParam, lParam);
+		if (!PostMessageW(m_targetHwnd, msg, wParam, lParam))
+			throw std::runtime_error("PostMessage failed");
 	}
 	else
 	{
-		SendMessageW(m_targetHwnd, msg, wParam, lParam);
+		if (!SendMessageTimeoutW(m_targetHwnd, msg, wParam, lParam, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 2000, nullptr))
+			throw std::runtime_error("Window message failed or timed out");
 	}
 }
 
@@ -412,7 +411,7 @@ void Win32WindowController::sendMouseInputAtClient(int x, int y, DWORD mouseFlag
 	POINT pt{ x, y };
 	if (!ClientToScreen(m_targetHwnd, &pt))
 	{
-		return;
+		throw std::runtime_error("Cannot resolve window coordinates");
 	}
 
 	int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -437,7 +436,7 @@ void Win32WindowController::sendMouseInputAtClient(int x, int y, DWORD mouseFlag
 	input.mi.dx = absX;
 	input.mi.dy = absY;
 	input.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE | mouseFlags;
-	SendInput(1, &input, sizeof(INPUT));
+	if (SendInput(1, &input, sizeof(INPUT)) != 1) throw std::runtime_error("SendInput failed");
 }
 
 std::string Win32WindowController::backendName() const
@@ -565,7 +564,7 @@ cv::Mat Win32WindowController::captureScreen()
 
 void Win32WindowController::click(int x, int y)
 {
-	if (!isConnected()) return;
+	if (!isConnected()) throw std::runtime_error("Window disconnected");
 	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
 	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
 	const int holdMs = m_config.humanizeInput ? Random::rangeInt(30, 80) : 30;
@@ -596,7 +595,7 @@ void Win32WindowController::doubleClick(int x, int y)
 
 void Win32WindowController::longClick(int x, int y, int durationMs)
 {
-	if (!isConnected()) return;
+	if (!isConnected()) throw std::runtime_error("Window disconnected");
 	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
 	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
 	const int dur = std::max(100, durationMs + (m_config.humanizeInput ? Random::rangeInt(-80, 80) : 0));
@@ -620,7 +619,7 @@ void Win32WindowController::longClick(int x, int y, int durationMs)
 
 void Win32WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 {
-	if (!isConnected()) return;
+	if (!isConnected()) throw std::runtime_error("Window disconnected");
 	constexpr int steps = 24;
 	const int stepDelay = std::max(8, durationMs / steps);
 
@@ -672,12 +671,26 @@ void Win32WindowController::drag(int x1, int y1, int x2, int y2, int durationMs)
 
 void Win32WindowController::keyPress(const std::string& key)
 {
-	if (!isConnected()) return;
+	if (!isConnected()) throw std::runtime_error("Window disconnected");
+	if (toLowerTrim(key) == "ctrl+a")
+	{
+		if (m_config.inputMode != "send_input")
+		{
+			dispatchWindowMessage(EM_SETSEL, 0, -1);
+			return;
+		}
+		INPUT keys[4]{};
+		for (auto& k : keys) k.type = INPUT_KEYBOARD;
+		keys[0].ki.wVk = keys[3].ki.wVk = VK_CONTROL;
+		keys[1].ki.wVk = keys[2].ki.wVk = 'A';
+		keys[2].ki.dwFlags = keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
+		if (SendInput(4, keys, sizeof(INPUT)) != 4) throw std::runtime_error("Select all failed");
+		return;
+	}
 	const WORD vk = resolveWin32VirtualKey(key);
 	if (vk == 0)
 	{
-		Logger::warn("win32", "Unknown Win32 key name: '" + key + "'");
-		return;
+		throw std::invalid_argument("Unsupported Win32 key: " + key);
 	}
 
 	const int holdMs = m_config.humanizeInput ? Random::rangeInt(25, 65) : 25;
@@ -686,7 +699,7 @@ void Win32WindowController::keyPress(const std::string& key)
 		INPUT down{};
 		down.type = INPUT_KEYBOARD;
 		down.ki.wVk = vk;
-		SendInput(1, &down, sizeof(INPUT));
+		if (SendInput(1, &down, sizeof(INPUT)) != 1) throw std::runtime_error("SendInput failed");
 
 		std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
 
@@ -694,7 +707,7 @@ void Win32WindowController::keyPress(const std::string& key)
 		up.type = INPUT_KEYBOARD;
 		up.ki.wVk = vk;
 		up.ki.dwFlags = KEYEVENTF_KEYUP;
-		SendInput(1, &up, sizeof(INPUT));
+		if (SendInput(1, &up, sizeof(INPUT)) != 1) throw std::runtime_error("SendInput failed");
 	}
 	else
 	{
@@ -713,9 +726,10 @@ void Win32WindowController::keyPress(const std::string& key)
 
 void Win32WindowController::inputText(const std::string& text)
 {
-	if (text.empty() || !isConnected()) return;
+	if (text.empty()) return;
+	if (!isConnected()) throw std::runtime_error("Window disconnected");
 	const std::wstring wide = utf8ToWide(text);
-	if (wide.empty()) return;
+	if (wide.empty()) throw std::runtime_error("Invalid text encoding");
 
 	if (m_config.inputMode == "send_input")
 	{
@@ -732,7 +746,7 @@ void Win32WindowController::inputText(const std::string& text)
 			inputs[1].ki.wScan = static_cast<WORD>(ch);
 			inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
 
-			SendInput(2, inputs, sizeof(INPUT));
+			if (SendInput(2, inputs, sizeof(INPUT)) != 2) throw std::runtime_error("SendInput failed");
 			std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(12, 35) : 5));
 		}
 	}

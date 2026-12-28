@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ase
 {
@@ -17,6 +18,9 @@ struct StopState
 	std::condition_variable cv;
 	bool stopRequested = false;
 	bool paused = false;
+	bool pauseNext = false;
+	std::unordered_set<std::string> breakpoints;
+	std::uint64_t epoch = 0;
 };
 
 std::mutex g_statesMutex;
@@ -75,7 +79,9 @@ void TaskControl::resetStop(const std::string& instanceKey)
 	{
 		std::lock_guard<std::mutex> lock(state->mutex);
 		state->stopRequested = false;
+		state->breakpoints.clear();
 		state->paused = false;
+		state->pauseNext = false;
 	}
 	state->cv.notify_all();
 }
@@ -87,11 +93,52 @@ bool TaskControl::shouldStop(const std::string& instanceKey)
 	return state->stopRequested;
 }
 
+std::uint64_t TaskControl::pauseEpoch(const std::string& instanceKey)
+{
+	auto state = getState(instanceKey);
+	std::lock_guard<std::mutex> lock(state->mutex);
+	return state->epoch;
+}
+
+void TaskControl::configureDebug(const std::string& key, const std::vector<std::string>& breakpoints, bool pauseOnEntry)
+{
+	auto state = getState(key);
+	std::lock_guard<std::mutex> lock(state->mutex);
+	state->breakpoints = std::unordered_set<std::string>(breakpoints.begin(), breakpoints.end());
+	state->pauseNext = pauseOnEntry;
+}
+
+bool TaskControl::checkpoint(const std::string& key, const std::string& stepId, int depth)
+{
+	auto state = getState(key);
+	std::lock_guard<std::mutex> lock(state->mutex);
+	if (state->stopRequested || (!state->pauseNext && (depth != 0 || !state->breakpoints.count(stepId))))
+		return false;
+	state->pauseNext = false;
+	state->paused = true;
+	++state->epoch;
+	return true;
+}
+
+bool TaskControl::stepOnce(const std::string& key)
+{
+	auto state = getState(key);
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		if (state->stopRequested || !state->paused) return false;
+		state->pauseNext = true;
+		state->paused = false;
+	}
+	state->cv.notify_all();
+	return true;
+}
+
 void TaskControl::pause(const std::string& instanceKey)
 {
 	auto state = getState(instanceKey);
 	{
 		std::lock_guard<std::mutex> lock(state->mutex);
+		if (!state->paused) ++state->epoch;
 		state->paused = true;
 	}
 	state->cv.notify_all();
@@ -103,6 +150,7 @@ void TaskControl::resume(const std::string& instanceKey)
 	{
 		std::lock_guard<std::mutex> lock(state->mutex);
 		state->paused = false;
+		state->pauseNext = false;
 	}
 	state->cv.notify_all();
 }
@@ -126,17 +174,19 @@ bool TaskControl::waitIfPaused(const std::string& instanceKey)
 
 bool TaskControl::sleepInterruptible(const std::string& instanceKey, int durationMs)
 {
-	if (durationMs <= 0)
-	{
-		return !shouldStop(instanceKey);
-	}
+	using Clock = std::chrono::steady_clock;
 	auto state = getState(instanceKey);
 	std::unique_lock<std::mutex> lock(state->mutex);
-	const bool stopped = state->cv.wait_for(
-		lock,
-		std::chrono::milliseconds(durationMs),
-		[&] { return state->stopRequested; });
-	return !stopped;
+	Clock::duration remaining = std::chrono::milliseconds(durationMs);
+	for (;;)
+	{
+		state->cv.wait(lock, [&] { return state->stopRequested || !state->paused; });
+		if (state->stopRequested) return false;
+		if (remaining <= Clock::duration::zero()) return true;
+		const auto start = Clock::now();
+		state->cv.wait_for(lock, remaining, [&] { return state->stopRequested || state->paused; });
+		remaining -= Clock::now() - start;
+	}
 }
 
 } // namespace ase

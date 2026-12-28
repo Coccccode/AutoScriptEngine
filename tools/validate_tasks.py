@@ -427,6 +427,15 @@ def _scan_nested_templates_and_recognizers(
                 )
 
 
+def _validate_retries(obj, errors, loc):
+    for field, limit in (("retries", 1000), ("retryDelayMs", 2147483647), ("maxRetryDelayMs", 2147483647)):
+        if field in obj and (not _is_int(obj[field]) or not 0 <= obj[field] <= limit):
+            errors.append(f"{loc}.{field}: expected integer in [0, {limit}]")
+    value = obj.get("retryBackoff", 1)
+    if not _is_number(value) or not 1 <= value < float("inf"):
+        errors.append(f"{loc}.retryBackoff: expected a finite number >= 1")
+
+
 def validate_task_data(
     data: Any,
     *,
@@ -474,11 +483,12 @@ def validate_task_data(
             errors.append("defaults: must be an object")
         else:
             resolved_defaults = _resolve_vars(defaults, vars_map, errors, "defaults")
+            _validate_retries(resolved_defaults, errors, "defaults")
             for int_field, min_val in (
                 ("timeoutMs", 0),
                 ("intervalMs", 1),
                 ("baseWidth", 0),
-                ("watchdogIntervalSteps", 1),
+                ("watchdogIntervalSteps", 0),
             ):
                 if int_field in resolved_defaults:
                     v = resolved_defaults[int_field]
@@ -497,6 +507,15 @@ def validate_task_data(
         steps: dict[str, Any] = {}
     else:
         steps = raw_steps
+
+    points = data.get("breakpoints", [])
+    if not isinstance(points, list) or any(not isinstance(s, str) or s not in steps for s in points):
+        errors.append("breakpoints: expected an array of existing step IDs")
+    elif len(set(points)) != len(points):
+        errors.append("breakpoints: duplicate step ID")
+    interval = data.get("watchdogIntervalSteps", 0)
+    if not _is_int(interval) or interval < 0:
+        errors.append("watchdogIntervalSteps: expected a non-negative integer")
 
     # 5. entry
     if "entry" not in data:
@@ -534,7 +553,7 @@ def validate_task_data(
                 )
 
         for ref_field in STEP_TRANSITION_FIELDS:
-            if ref_field in step and step[ref_field] is not None:
+            if ref_field in step:
                 _validate_step_refs(step[ref_field], steps, errors, f"{loc}.{ref_field}")
 
         if "offset" in step and step["offset"] is not None:
@@ -556,7 +575,8 @@ def validate_task_data(
             if not isinstance(tags, list) or not all(isinstance(t, str) and t for t in tags):
                 errors.append(f"{loc}.tags: must be a list of non-empty strings")
 
-        for delay_field in ("timeoutMs", "intervalMs", "beforeDelayMs", "afterDelayMs", "delayMs", "durationMs", "retries"):
+        _validate_retries(step, errors, loc)
+        for delay_field in ("timeoutMs", "intervalMs", "beforeDelayMs", "afterDelayMs", "delayMs", "durationMs"):
             if delay_field in step and (not _is_int(step[delay_field]) or step[delay_field] < 0):
                 errors.append(f"{loc}.{delay_field}: must be a non-negative integer")
 
@@ -591,14 +611,14 @@ def validate_task_data(
                 if "enabled" in wd and not isinstance(wd["enabled"], bool):
                     errors.append(f"{wd_loc}.enabled: must be a boolean")
 
-                for int_field in ("beforeDelayMs", "afterDelayMs", "cooldownMs"):
+                for int_field in ("beforeDelayMs", "afterDelayMs", "cooldownMs", "maxTriggers"):
                     if int_field in wd and (not _is_int(wd[int_field]) or wd[int_field] < 0):
                         errors.append(f"{wd_loc}.{int_field}: must be a non-negative integer")
 
                 if "offset" in wd and wd["offset"] is not None:
                     _validate_offset(wd["offset"], errors, f"{wd_loc}.offset")
 
-                if "next" in wd and wd["next"] is not None and steps:
+                if "next" in wd and steps:
                     _validate_step_refs(wd["next"], steps, errors, f"{wd_loc}.next")
 
                 if "params" in wd and wd["params"] is not None:

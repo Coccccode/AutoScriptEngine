@@ -2,6 +2,8 @@
 
 一个跨 **Windows** 与 **Ubuntu (Linux)** 的通用自动化脚本引擎（C++17 核心 + `pybind11` 扩展 + PySide6 多实例可视化工作台 + 插件化业务扩展）。
 
+使用前请阅读 [配置隔离与运行包说明](docs/RELEASE.md) 和 [工作流指南](docs/WORKFLOW_GUIDE.md)。编辑器按 F9 切换断点，调试时用 F10 单步、F5 继续。
+
 ## 核心特性
 
 ### 1. 通用自动化引擎（与具体业务彻底解耦）
@@ -22,7 +24,7 @@
 
 ### 2. 跨平台后端（Windows + Ubuntu）
 - **Windows**：WGC (Windows Graphics Capture，复用 D3D11 staging 纹理) / GDI `PrintWindow` 截屏；支持 `send_message` / `post_message` / `send_input` 三种输入模式；支持失焦窗口 `WM_ACTIVATE` 后台点击、最小化窗口无焦点恢复（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）与隐身后台模式（`WS_EX_LAYERED` `alpha=1` 保持 DWM 持续渲染）。
-- **Ubuntu (Linux)**：X11 `XComposite` 遮挡穿透后台截屏 + `XSendEvent`（后台不劫持鼠标）/ `XTest`（前台硬件）双输入模式；Wayland 回退后端（`grim`/`gnome-screenshot` + `ydotool`）；无 X11 开发库时自动降级为 ADB。
+- **Ubuntu (Linux)**：X11 `XComposite` 遮挡穿透后台截屏 + `XSendEvent`（后台不劫持鼠标）/ `XTest`（前台硬件）双输入模式；Wayland 回退后端（`grim`/`gnome-screenshot` + `ydotool`）；窗口后端不可用时报告错误，使用 ADB 需明确选择该模式。
 - **ADB（双平台通用）**：常驻持久 `adb shell` 交互管道（大幅降低单次点击/滑动延迟，断线自动重连）+ 拟人化高斯偏移点击与贝塞尔曲线滑动，模拟器彻底最小化或藏入托盘亦可全程后台运行。
 
 ### 3. PySide6 可视化工作台 (`ui/`)
@@ -36,7 +38,7 @@
 - [docs/WORKFLOW_GUIDE.md](docs/WORKFLOW_GUIDE.md)（v2 工作流 JSON 全字段速查与 Python 插件开发手册）
 - [schemas/task.schema.json](schemas/task.schema.json) 与 [schemas/config.schema.json](schemas/config.schema.json) 提供 VS Code 字段补全与校验。
 - [tools/validate_tasks.py](tools/validate_tasks.py) 静态检查 JSON 语法、`$vars` 引用、悬空步骤跳转与缺失模板图。
-- [.github/workflows/ci.yml](.github/workflows/ci.yml) 在 `ubuntu-latest` 与 `windows-latest` 自动构建并运行全部 C++ 与 Python 测试。
+- [.github/workflows/ci.yml](.github/workflows/ci.yml) 在 `ubuntu-latest` 与 `windows-latest` 自动构建并运行 C++ 测试、任务校验和插件检查。Ubuntu 还运行虚拟 X11 输入测试与离屏 Qt 测试。
 
 ---
 
@@ -46,7 +48,7 @@
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential cmake libopencv-dev libx11-dev libxtst-dev libxcomposite-dev adb
+sudo apt install -y build-essential cmake libopencv-dev libx11-dev libxtst-dev libxcomposite-dev xvfb xauth adb
 # 如需编译 Python 扩展模块和启动 PySide6 UI
 sudo apt install -y python3-dev python3-pip libxcb-cursor0
 python3 -m pip install -r requirements.txt
@@ -55,6 +57,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 python3 tools/validate_tasks.py
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -p "test_*.py"
+./build/ase_cli --task self_check
 python3 task_ui.py
 ```
 
@@ -70,3 +74,10 @@ python task_ui.py
 ```
 
 > 若运行 Python UI 时 OpenCV DLL 不在系统 `PATH` 中，可设置环境变量 `OPENCV_BIN_DIR` 指向 OpenCV 的 `bin` 目录。
+
+## 首次运行与本地配置
+
+- 在项目根目录使用 [self_check.json](tasks/self_check.json) 验证变量、分支和结束状态。该任务不需要图片，也不发送鼠标或键盘输入。其他示例依赖本地模板，使用前请检查校验器列出的缺图警告。
+- 实例配置需要指定 controlMode 或兼容字段 controlType。读取失败时跳过损坏的实例并保留原文件。配置变更采用原子替换，上一版保存在同目录的 .json.bak 文件中。关闭工作台后可用备份恢复。
+- 后台模式需指定有效目标窗口。X11 桌面级输入需要显式选择 send_input。Wayland 的 ydotool 仅支持全局输入，指定窗口时会拒绝发送。X11 文本接口遇到不支持的非 ASCII 字符会报告错误。
+- 停止会阻止后续命令。已经提交的系统输入、设备命令和正在进行的网络调用可能需要时间结束。重要步骤可添加后续画面识别，验证实际操作结果。

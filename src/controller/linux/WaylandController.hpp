@@ -34,7 +34,7 @@ public:
 
 private:
 	bool ensureYdotoolAvailable() const;
-	bool runYdotool(const std::vector<std::string>& args) const;
+	void runYdotool(const std::vector<std::string>& args) const;
 
 	InstanceConfig m_config;
 	mutable std::mutex m_sizeMutex;

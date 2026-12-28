@@ -165,6 +165,7 @@ py::dict eventToPyDict(const ase::StepEvent& ev)
 	d["elapsed_ms"] = ev.elapsedMs;
 	d["attempt"] = ev.attempt;
 	d["message"] = ev.message;
+	if (ev.variables.is_object()) d["variables"] = jsonToPy(ev.variables);
 	py::dict bounds;
 	bounds["x"] = ev.bounds.x;
 	bounds["y"] = ev.bounds.y;
@@ -176,54 +177,73 @@ py::dict eventToPyDict(const ase::StepEvent& ev)
 
 // ---------- Shared per-instance device registry ----------
 
+// Registry and ownership flags are accessed only while holding the GIL.
+// Operations retain a shared, immutable device snapshot while the GIL is released.
 struct SharedDevice
 {
 	std::string rawConfig;
 	ase::InstanceConfig config;
 	std::shared_ptr<ase::CachedController> controller;
-	std::unique_ptr<ase::CaptureService> captureService;
+	ase::CaptureService captureService;
+	bool preview = false;
+	bool task = false;
 };
 
-std::mutex g_devicesMutex;
-std::unordered_map<std::string, std::unique_ptr<SharedDevice>> g_devices;
+std::unordered_map<std::string, std::shared_ptr<SharedDevice>> g_devices;
+bool g_closing = false;
+unsigned g_operations = 0;
+
+void finishShutdown()
+{
+	g_devices.clear();
+	ase::OcrServicePool::shutdownAll();
+	clearAllPythonCallbacks();
+}
+
+struct Operation
+{
+	Operation()
+	{
+		if (g_closing) throw std::runtime_error("Engine is shutting down");
+		++g_operations;
+	}
+	~Operation()
+	{
+		if (--g_operations == 0 && g_closing) finishShutdown();
+	}
+};
 
 std::string normalizeKey(const std::string& configPath)
 {
-	return configPath.empty() ? "configs/config.json" : configPath;
+	return configPath.empty() ? ase::InstanceConfig::defaultPath() : configPath;
 }
 
-std::string readFileText(const std::string& path)
+std::shared_ptr<SharedDevice> getOrCreateDevice(const std::string& configPath)
 {
-	std::ifstream f(path, std::ios::binary);
-	if (!f.is_open()) return {};
-	return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-}
-
-SharedDevice* getOrCreateDevice(const std::string& configPath)
-{
-	std::lock_guard<std::mutex> lock(g_devicesMutex);
+	if (g_closing) throw std::runtime_error("Engine is shutting down");
 	const std::string key = normalizeKey(configPath);
-	const std::string raw = readFileText(key);
-
+	std::ifstream file(key, std::ios::binary);
+	if (!file) throw std::runtime_error("Cannot open configuration: " + key);
+	const std::string raw((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 	auto& slot = g_devices[key];
-	if (!slot)
-	{
-		slot = std::make_unique<SharedDevice>();
-		slot->captureService = std::make_unique<ase::CaptureService>();
-	}
+	if (slot && slot->rawConfig == raw) return slot;
+	if (slot && (slot->task || slot.use_count() > 1))
+		throw std::runtime_error("Device configuration changed while in use: " + key);
 
-	if (slot->controller && slot->rawConfig == raw)
+	auto next = std::make_shared<SharedDevice>();
+	next->rawConfig = raw;
+	next->config = ase::InstanceConfig::fromJson(nlohmann::json::parse(raw));
+	next->controller = std::make_shared<ase::CachedController>(
+		ase::ControllerFactory::create(next->config), key);
+	if (slot)
 	{
-		return slot.get();
+		next->preview = slot->preview;
+		slot->captureService.stop();
 	}
-
-	slot->captureService->stop();
-	slot->config = ase::InstanceConfig::loadFromFile(key);
-	auto rawCtrl = ase::ControllerFactory::create(slot->config);
-	slot->controller = std::make_shared<ase::CachedController>(std::move(rawCtrl), key);
-	slot->rawConfig = raw;
 	ase::FrameCache::clear(key);
-	return slot.get();
+	if (next->preview) next->captureService.start(next->controller.get(), next->config.captureFps);
+	slot = next;
+	return next;
 }
 
 cv::Mat resizeToFit(const cv::Mat& image, int maxWidth, int maxHeight)
@@ -433,7 +453,7 @@ public:
 					: frame;
 				if (!cropped.empty())
 				{
-					results = m_ctx->ocr()->recognize(cropped, cfgName);
+					results = m_ctx->recognizeText(cropped, cfgName);
 				}
 			}
 		}
@@ -635,30 +655,24 @@ void clearEventCallback(const std::string& configPath)
 
 void startCapture(const std::string& configPath, int fps)
 {
-	SharedDevice* dev = getOrCreateDevice(configPath);
-	if (dev && dev->captureService)
-	{
-		dev->captureService->start(dev->controller.get(), fps <= 0 ? 30 : fps);
-	}
+	auto dev = getOrCreateDevice(configPath);
+	dev->captureService.start(dev->controller.get(), fps <= 0 ? 30 : fps);
+	dev->preview = true;
 }
 
 void stopCapture(const std::string& configPath)
 {
-	const std::string key = normalizeKey(configPath);
-	if (!ase::FrameCache::isTaskRunning(key))
-	{
-		SharedDevice* dev = getOrCreateDevice(key);
-		if (dev && dev->captureService)
-		{
-			dev->captureService->stop();
-		}
-	}
+	const auto it = g_devices.find(normalizeKey(configPath));
+	if (it == g_devices.end() || !it->second) return;
+	auto& dev = *it->second;
+	dev.preview = false;
+	if (!dev.task) dev.captureService.stop();
 }
 
 bool isCaptureRunning(const std::string& configPath)
 {
-	SharedDevice* dev = getOrCreateDevice(configPath);
-	return dev && dev->captureService && dev->captureService->isRunning();
+	const auto it = g_devices.find(normalizeKey(configPath));
+	return it != g_devices.end() && it->second && it->second->captureService.isRunning();
 }
 
 bool isTaskRunning(const std::string& configPath)
@@ -685,10 +699,38 @@ bool runTask(
 	const std::string& taskFile,
 	const std::string& configPath,
 	const std::string& entryOverride,
-	py::object logCallback)
+	py::object logCallback,
+	bool resetStop,
+	const std::vector<std::string>& breakpoints,
+	bool pauseOnEntry)
 {
+	Operation operation;
 	const std::string key = normalizeKey(configPath);
-	ase::TaskControl::resetStop(key);
+	auto dev = getOrCreateDevice(key);
+	if (dev->task) throw std::runtime_error("This instance already has a running task");
+	if (resetStop) ase::TaskControl::resetStop(key);
+	if (ase::TaskControl::shouldStop(key)) return false;
+
+	struct TaskLease
+	{
+		SharedDevice& dev;
+		const std::string& key;
+		~TaskLease()
+		{
+			ase::TaskControl::configureDebug(key, {}, false);
+			ase::TaskControl::resume(key);
+			dev.task = false;
+			if (!dev.preview) dev.captureService.stop();
+			ase::FrameCache::setTaskRunning(key, false);
+			ase::Logger::clearCallback(key);
+			std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
+			g_pyLogKeys.erase(key);
+		}
+	} lease{ *dev, key };
+	ase::TaskControl::configureDebug(key, breakpoints, pauseOnEntry);
+	dev->task = true;
+	ase::FrameCache::setTaskRunning(key, true);
+	dev->captureService.start(dev->controller.get(), dev->config.captureFps);
 
 	if (!logCallback.is_none())
 	{
@@ -714,47 +756,18 @@ bool runTask(
 		});
 	}
 
-	SharedDevice* dev = getOrCreateDevice(key);
-	if (!dev || !dev->controller)
-	{
-		ase::Logger::clearCallback(key);
-		return false;
-	}
-
-	dev->captureService->start(dev->controller.get(), dev->config.captureFps);
-	ase::FrameCache::setTaskRunning(key, true);
-
 	ase::OcrClientOptions ocrOpts;
 	ocrOpts.host = dev->config.ocrHost;
+	ocrOpts.socketTimeoutMs = dev->config.ocrTimeoutMs;
 	ocrOpts.port = dev->config.ocrPort;
 	ocrOpts.executablePath = dev->config.ocrExecutable;
 	ocrOpts.configName = dev->config.ocrConfig;
 	ocrOpts.autoStart = dev->config.ocrAutoStart;
 	auto ocr = ase::OcrServicePool::acquire(ocrOpts);
 
-	bool ok = false;
-	try
-	{
-		ase::TaskEngine engine(dev->controller, dev->config, key, ocr);
-		py::gil_scoped_release release;
-		ok = engine.runTaskFile(taskFile, entryOverride);
-	}
-	catch (...)
-	{
-		ase::FrameCache::setTaskRunning(key, false);
-		ase::Logger::clearCallback(key);
-		std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
-		g_pyLogKeys.erase(key);
-		throw;
-	}
-
-	ase::FrameCache::setTaskRunning(key, false);
-	ase::Logger::clearCallback(key);
-	{
-		std::lock_guard<std::mutex> lock(g_pyCallbacksMutex);
-		g_pyLogKeys.erase(key);
-	}
-	return ok;
+	ase::TaskEngine engine(dev->controller, dev->config, key, ocr);
+	py::gil_scoped_release release;
+	return engine.runTaskFile(taskFile, entryOverride);
 }
 
 py::dict testStep(
@@ -766,18 +779,12 @@ py::dict testStep(
 	const nlohmann::json stepJson = pyToJson(stepDict);
 	const nlohmann::json varsJson = varsObj.is_none() ? nlohmann::json::object() : pyToJson(varsObj);
 
-	SharedDevice* dev = getOrCreateDevice(key);
-	if (!dev || !dev->controller)
-	{
-		py::dict err;
-		err["ok"] = false;
-		err["matched"] = false;
-		err["error"] = "Device controller unavailable";
-		return err;
-	}
+	Operation operation;
+	auto dev = getOrCreateDevice(key);
 
 	ase::OcrClientOptions ocrOpts;
 	ocrOpts.host = dev->config.ocrHost;
+	ocrOpts.socketTimeoutMs = dev->config.ocrTimeoutMs;
 	ocrOpts.port = dev->config.ocrPort;
 	ocrOpts.executablePath = dev->config.ocrExecutable;
 	ocrOpts.configName = dev->config.ocrConfig;
@@ -820,24 +827,13 @@ py::bytes latestPng(const std::string& configPath, int maxWidth, int maxHeight, 
 py::bytes capturePng(const std::string& configPath, int maxWidth, int maxHeight)
 {
 	const std::string key = normalizeKey(configPath);
-	if (!isCaptureRunning(key))
-	{
-		startCapture(key, 30);
-	}
-
+	Operation operation;
+	auto dev = getOrCreateDevice(key);
 	cv::Mat image;
-	bool got = false;
 	{
 		py::gil_scoped_release release;
-		got = ase::FrameCache::waitLatest(key, image, 3000, 500);
-		if (!got)
-		{
-			SharedDevice* dev = getOrCreateDevice(key);
-			if (dev && dev->controller)
-			{
-				image = dev->controller->captureFresh();
-			}
-		}
+		if (!dev->captureService.isRunning() || !ase::FrameCache::waitLatest(key, image, 500, 500))
+			image = dev->controller->captureFresh();
 	}
 	return matToPngBytes(resizeToFit(image, maxWidth, maxHeight));
 }
@@ -872,20 +868,17 @@ bool setWindowStealthBackground(std::uint64_t hwnd, bool enable)
 
 void shutdownAll()
 {
+	if (g_closing) return;
+	g_closing = true;
 	ase::TaskControl::requestStopAll();
+	for (auto& [_, dev] : g_devices)
 	{
-		std::lock_guard<std::mutex> lock(g_devicesMutex);
-		for (auto& [_, dev] : g_devices)
-		{
-			if (dev && dev->captureService)
-			{
-				dev->captureService->stop();
-			}
-		}
-		g_devices.clear();
+		if (!dev) continue;
+		dev->preview = false;
+		if (!dev->task) dev->captureService.stop();
 	}
-	ase::OcrServicePool::shutdownAll();
-	clearAllPythonCallbacks();
+	// Never wait for a Python callback while holding the GIL.
+	if (!g_operations) finishShutdown();
 }
 
 } // namespace
@@ -951,30 +944,41 @@ PYBIND11_MODULE(autoscript_engine, m)
 
 	m.def("run_task", &runTask,
 		py::arg("task_file"),
-		py::arg("config_path") = "configs/config.json",
+		py::arg("config_path") = "",
 		py::arg("entry") = "",
-		py::arg("log_callback") = py::none());
+		py::arg("log_callback") = py::none(),
+		py::arg("reset_stop") = true,
+		py::arg("breakpoints") = std::vector<std::string>{},
+		py::arg("pause_on_entry") = false);
+	m.def("step_task", [](const std::string& path) {
+		return ase::TaskControl::stepOnce(normalizeKey(path));
+	}, py::arg("config_path") = "");
+	m.def("prepare_task", [](const std::string& path) {
+		const auto key = normalizeKey(path);
+		if (g_closing || isTaskRunning(key)) throw std::runtime_error("Instance unavailable");
+		ase::TaskControl::resetStop(key);
+	});
 	m.def("test_step", &testStep,
-		py::arg("config_path") = "configs/config.json",
+		py::arg("config_path") = "",
 		py::arg("step") = py::dict(),
 		py::arg("vars") = py::none());
-	m.def("pause_task", &pauseTask, py::arg("config_path") = "configs/config.json");
-	m.def("resume_task", &resumeTask, py::arg("config_path") = "configs/config.json");
-	m.def("is_task_paused", &isTaskPaused, py::arg("config_path") = "configs/config.json");
-	m.def("request_stop", &requestStop, py::arg("config_path") = "configs/config.json");
+	m.def("pause_task", &pauseTask, py::arg("config_path") = "");
+	m.def("resume_task", &resumeTask, py::arg("config_path") = "");
+	m.def("is_task_paused", &isTaskPaused, py::arg("config_path") = "");
+	m.def("request_stop", &requestStop, py::arg("config_path") = "");
 	m.def("request_stop_all", &requestStopAll);
 
-	m.def("start_capture", &startCapture, py::arg("config_path") = "configs/config.json", py::arg("fps") = 30);
-	m.def("stop_capture", &stopCapture, py::arg("config_path") = "configs/config.json");
-	m.def("is_capture_running", &isCaptureRunning, py::arg("config_path") = "configs/config.json");
-	m.def("is_task_running", &isTaskRunning, py::arg("config_path") = "configs/config.json");
+	m.def("start_capture", &startCapture, py::arg("config_path") = "", py::arg("fps") = 30);
+	m.def("stop_capture", &stopCapture, py::arg("config_path") = "");
+	m.def("is_capture_running", &isCaptureRunning, py::arg("config_path") = "");
+	m.def("is_task_running", &isTaskRunning, py::arg("config_path") = "");
 	m.def("latest_png", &latestPng,
-		py::arg("config_path") = "configs/config.json",
+		py::arg("config_path") = "",
 		py::arg("max_width") = 0,
 		py::arg("max_height") = 0,
 		py::arg("max_age_ms") = 0);
 	m.def("capture_png", &capturePng,
-		py::arg("config_path") = "configs/config.json",
+		py::arg("config_path") = "",
 		py::arg("max_width") = 0,
 		py::arg("max_height") = 0);
 

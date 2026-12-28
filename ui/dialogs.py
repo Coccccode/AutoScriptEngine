@@ -128,6 +128,10 @@ class SettingsDialog(QDialog):
         ocr_form.setSpacing(10)
 
         ocr_cfg = cfg.get("ocr") if isinstance(cfg.get("ocr"), dict) else {}
+        self._ocr_cfg = dict(ocr_cfg)
+        self.ocr_timeout = QSpinBox()
+        self.ocr_timeout.setRange(100, 120000)
+        self.ocr_timeout.setValue(int(ocr_cfg.get("timeoutMs", 10000)))
         self.ocr_host = QLineEdit(str(ocr_cfg.get("host", "127.0.0.1")))
         self.ocr_port = QSpinBox()
         self.ocr_port.setRange(1, 65535)
@@ -140,6 +144,7 @@ class SettingsDialog(QDialog):
 
         ocr_form.addRow("OCR 主机", self.ocr_host)
         ocr_form.addRow("OCR 端口", self.ocr_port)
+        ocr_form.addRow("通信超时 (ms)", self.ocr_timeout)
         ocr_form.addRow("OCR 可执行文件", self.ocr_executable)
         ocr_form.addRow("OCR 配置文件", self.ocr_config)
         ocr_form.addRow("", self.ocr_auto_start)
@@ -168,6 +173,8 @@ class SettingsDialog(QDialog):
             "saveFailureSnapshots": self.save_failure_snapshots.isChecked(),
             "debugSaveScreenshots": self.debug_shots.isChecked(),
             "ocr": {
+                **self._ocr_cfg,
+                "timeoutMs": self.ocr_timeout.value(),
                 "host": self.ocr_host.text().strip() or "127.0.0.1",
                 "port": self.ocr_port.value(),
                 "executable": self.ocr_executable.text().strip(),

@@ -114,7 +114,7 @@ struct PaddleOcrClient::ProcessHandle
 	pid_t pid = -1;
 #endif
 
-	bool isAlive() const
+	bool isAlive()
 	{
 #ifdef _WIN32
 		if (!handle) return false;
@@ -124,6 +124,7 @@ struct PaddleOcrClient::ProcessHandle
 		if (pid <= 0) return false;
 		int status = 0;
 		pid_t res = waitpid(pid, &status, WNOHANG);
+		if (res == pid || (res < 0 && errno == ECHILD)) pid = -1;
 		return res == 0;
 #endif
 	}
@@ -400,6 +401,12 @@ std::string PaddleOcrClient::sendTcpRequest(const std::string& jsonBody) const
 		payload.push_back('\n');
 	}
 
+#ifdef MSG_NOSIGNAL
+	constexpr int sendFlags = MSG_NOSIGNAL;
+#else
+	constexpr int sendFlags = 0;
+#endif
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(m_options.socketTimeoutMs);
 	std::size_t totalSent = 0;
 	while (totalSent < payload.size())
 	{
@@ -407,8 +414,8 @@ std::string PaddleOcrClient::sendTcpRequest(const std::string& jsonBody) const
 			sock,
 			payload.data() + totalSent,
 			static_cast<int>(payload.size() - totalSent),
-			0);
-		if (sent <= 0)
+			sendFlags);
+		if (sent <= 0 || std::chrono::steady_clock::now() > deadline)
 		{
 			closeSocket(sock);
 			return {};
@@ -429,6 +436,11 @@ std::string PaddleOcrClient::sendTcpRequest(const std::string& jsonBody) const
 		if (received <= 0)
 		{
 			break;
+		}
+		if (response.size() + received > 8 * 1024 * 1024 || std::chrono::steady_clock::now() > deadline)
+		{
+			closeSocket(sock);
+			return {};
 		}
 		response.append(buf, static_cast<std::size_t>(received));
 
@@ -509,62 +521,52 @@ std::string PaddleOcrClient::encodeMatToBase64Png(const cv::Mat& image)
 std::vector<OcrResult> PaddleOcrClient::parseResponse(const std::string& jsonStr)
 {
 	std::vector<OcrResult> results;
-	if (jsonStr.empty())
-	{
-		return results;
-	}
+	const auto root = nlohmann::json::parse(jsonStr);
+	const int code = root.value("code", 100);
+	if (code == 101) return results; // Valid image, no text.
+	if (code != 100 || !root.contains("data") || !root["data"].is_array())
+		throw std::runtime_error("Invalid OCR response, code " + std::to_string(code));
 
-	try
+	for (const auto& item : root["data"])
 	{
-		const auto root = nlohmann::json::parse(jsonStr);
-		if (!root.is_object() || !root.contains("data") || !root["data"].is_array())
+		if (!item.is_object() || !item.contains("text") || !item.contains("score"))
+			throw std::runtime_error("Malformed OCR result");
+
+		OcrResult r;
+		r.text = item.value("text", std::string{});
+		r.score = item.value("score", 0.0);
+
+		if (item.contains("box") && item["box"].is_array())
 		{
-			return results;
+			const auto& box = item["box"];
+			if (box.size() >= 4 && box[0].is_array() && box[2].is_array() &&
+				box[0].size() >= 2 && box[2].size() >= 2)
+			{
+				const int x1 = box[0][0].get<int>();
+				const int y1 = box[0][1].get<int>();
+				const int x2 = box[2][0].get<int>();
+				const int y2 = box[2][1].get<int>();
+				r.bounds = cv::Rect(x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1));
+			}
+			else if (box.size() >= 4 && box[0].is_number())
+			{
+				const int x1 = box[0].get<int>();
+				const int y1 = box[1].get<int>();
+				const int x2 = box[2].get<int>();
+				const int y2 = box[3].get<int>();
+				r.bounds = cv::Rect(x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1));
+			}
 		}
-
-		for (const auto& item : root["data"])
+		else
 		{
-			if (!item.is_object()) continue;
-
-			OcrResult r;
-			r.text = item.value("text", std::string{});
-			r.score = item.value("score", 0.0);
-
-			if (item.contains("box") && item["box"].is_array())
-			{
-				const auto& box = item["box"];
-				if (box.size() >= 4 && box[0].is_array() && box[2].is_array() &&
-					box[0].size() >= 2 && box[2].size() >= 2)
-				{
-					const int x1 = box[0][0].get<int>();
-					const int y1 = box[0][1].get<int>();
-					const int x2 = box[2][0].get<int>();
-					const int y2 = box[2][1].get<int>();
-					r.bounds = cv::Rect(x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1));
-				}
-				else if (box.size() >= 4 && box[0].is_number())
-				{
-					const int x1 = box[0].get<int>();
-					const int y1 = box[1].get<int>();
-					const int x2 = box[2].get<int>();
-					const int y2 = box[3].get<int>();
-					r.bounds = cv::Rect(x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1));
-				}
-			}
-			else
-			{
-				r.bounds = cv::Rect(
-					item.value("x", 0),
-					item.value("y", 0),
-					item.value("width", 0),
-					item.value("height", 0));
-			}
-			results.push_back(std::move(r));
+			r.bounds = cv::Rect(
+				item.value("x", 0),
+				item.value("y", 0),
+				item.value("width", 0),
+				item.value("height", 0));
 		}
-	}
-	catch (const std::exception& ex)
-	{
-		Logger::error("ocr", std::string("Failed to parse OCR JSON: ") + ex.what());
+		if (r.bounds.empty()) throw std::runtime_error("Invalid OCR bounds");
+		results.push_back(std::move(r));
 	}
 
 	return results;
@@ -572,20 +574,11 @@ std::vector<OcrResult> PaddleOcrClient::parseResponse(const std::string& jsonStr
 
 std::vector<OcrResult> PaddleOcrClient::recognize(const cv::Mat& image, const std::string& configName)
 {
-	if (image.empty())
-	{
-		return {};
-	}
-	if (!ensureReady())
-	{
-		return {};
-	}
+	if (image.empty()) throw std::runtime_error("Empty OCR image");
+	if (!ensureReady()) throw std::runtime_error("OCR server unavailable");
 
 	const std::string b64 = encodeMatToBase64Png(image);
-	if (b64.empty())
-	{
-		return {};
-	}
+	if (b64.empty()) throw std::runtime_error("OCR image encoding failed");
 
 	nlohmann::json req;
 	req["image_base64"] = b64;
@@ -595,10 +588,7 @@ std::vector<OcrResult> PaddleOcrClient::recognize(const cv::Mat& image, const st
 	}
 
 	const std::string resp = sendTcpRequest(req.dump());
-	if (resp.empty())
-	{
-		return {};
-	}
+	if (resp.empty()) throw std::runtime_error("OCR connection failed or timed out");
 	return parseResponse(resp);
 }
 
@@ -611,7 +601,8 @@ std::unordered_map<std::string, std::shared_ptr<PaddleOcrClient>> g_pool;
 std::shared_ptr<IOcrEngine> OcrServicePool::acquire(const OcrClientOptions& options)
 {
 	std::lock_guard<std::mutex> lock(g_poolMutex);
-	const std::string key = options.host + ":" + std::to_string(options.port);
+	const std::string key = nlohmann::json::array({options.host, options.port, options.configName,
+		options.executablePath, options.autoStart, options.socketTimeoutMs}).dump();
 	auto it = g_pool.find(key);
 	if (it != g_pool.end())
 	{

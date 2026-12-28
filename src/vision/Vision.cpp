@@ -401,10 +401,7 @@ std::optional<MatchResult> VisionEngine::matchTemplate(
 	const TemplateMatchOptions& options)
 {
 	cv::Mat tpl = m_cache.load(templatePath, options.useMask);
-	if (tpl.empty())
-	{
-		return std::nullopt;
-	}
+	if (tpl.empty()) throw std::runtime_error("Template missing or unreadable: " + templatePath);
 	auto res = matchTemplate(fullFrame, tpl, options);
 	if (res)
 	{
@@ -433,7 +430,7 @@ std::optional<MatchResult> VisionEngine::matchTemplate(
 	PreparedTemplatePair prepared;
 	if (!prepareMatchInputs(searchImg, templateImg, fullFrame.cols, options, methodSupportsMask(options.matchMethod), prepared))
 	{
-		return std::nullopt;
+		throw std::runtime_error("Template does not fit the search region");
 	}
 
 	cv::Mat result;
@@ -487,10 +484,7 @@ std::vector<MatchResult> VisionEngine::matchTemplateMulti(
 	const TemplateMatchOptions& options)
 {
 	cv::Mat tpl = m_cache.load(templatePath, options.useMask);
-	if (tpl.empty())
-	{
-		return {};
-	}
+	if (tpl.empty()) throw std::runtime_error("Template missing or unreadable: " + templatePath);
 	auto results = matchTemplateMulti(fullFrame, tpl, options);
 	for (auto& r : results)
 	{
@@ -520,7 +514,7 @@ std::vector<MatchResult> VisionEngine::matchTemplateMulti(
 	PreparedTemplatePair prepared;
 	if (!prepareMatchInputs(searchImg, templateImg, fullFrame.cols, options, methodSupportsMask(options.matchMethod), prepared))
 	{
-		return matches;
+		throw std::runtime_error("Template does not fit the search region");
 	}
 
 	cv::Mat result;

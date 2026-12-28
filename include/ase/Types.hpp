@@ -48,7 +48,7 @@ struct OcrResult
 
 struct StepEvent
 {
-	std::string type; // step_started | step_matched | step_failed | watchdog_triggered | task_started | task_finished
+	std::string type; // step_paused | step_started | step_retry | step_matched | step_failed | watchdog_triggered | task_started | task_finished
 	std::string instanceKey;
 	std::string taskName;
 	std::string stepId;
@@ -59,6 +59,7 @@ struct StepEvent
 	int elapsedMs = 0;
 	int attempt = 0;
 	std::string message;
+	nlohmann::json variables;
 };
 
 struct InstanceConfig
@@ -82,6 +83,7 @@ struct InstanceConfig
 	// OCR settings
 	std::string ocrHost = "127.0.0.1";
 	int ocrPort = 8888;
+	int ocrTimeoutMs = 10000;
 	std::string ocrExecutable;
 	std::string ocrConfig = "config_chinese.txt";
 	bool ocrAutoStart = true;
@@ -99,6 +101,7 @@ struct InstanceConfig
 	std::string runTaskName;
 
 	static InstanceConfig fromJson(const nlohmann::json& j);
+	static std::string defaultPath();
 	static InstanceConfig loadFromFile(const std::filesystem::path& path);
 	nlohmann::json toJson() const;
 };

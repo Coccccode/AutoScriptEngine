@@ -1,6 +1,9 @@
 #include "ase/Types.hpp"
 
+#include <algorithm>
+#include <cstdlib>
 #include <fstream>
+#include <stdexcept>
 
 namespace ase
 {
@@ -24,36 +27,21 @@ std::string defaultBackendForPlatform(ControlMode mode)
 InstanceConfig InstanceConfig::fromJson(const nlohmann::json& j)
 {
 	InstanceConfig cfg;
-	if (!j.is_object())
-	{
-		return cfg;
-	}
+	if (!j.is_object() || (!j.contains("controlMode") && !j.contains("controlType")))
+		throw std::invalid_argument("Missing controlMode");
+	const auto& modeValue = j.at(j.contains("controlType") ? "controlType" : "controlMode");
+	if (modeValue != "adb" && modeValue != "ADB" && modeValue != "window" && modeValue != "WINDOW"
+		&& !(j.contains("controlType") && modeValue.is_number_integer() && (modeValue == 0 || modeValue == 1)))
+		throw std::invalid_argument("Invalid control mode");
 
 	cfg.instanceName = j.value("instanceName", cfg.instanceName);
 
-	if (j.contains("controlType"))
-	{
-		if (j["controlType"].is_number_integer())
-		{
-			cfg.controlMode = j["controlType"].get<int>() == 0 ? ControlMode::Adb : ControlMode::Window;
-		}
-		else if (j["controlType"].is_string())
-		{
-			const auto mode = j["controlType"].get<std::string>();
-			cfg.controlMode = (mode == "adb" || mode == "ADB") ? ControlMode::Adb : ControlMode::Window;
-		}
-	}
-	else if (j.contains("controlMode") && j["controlMode"].is_string())
-	{
-		const auto mode = j["controlMode"].get<std::string>();
-		cfg.controlMode = (mode == "adb" || mode == "ADB") ? ControlMode::Adb : ControlMode::Window;
-	}
+	cfg.controlMode = (modeValue == "adb" || modeValue == "ADB" || modeValue == 0)
+		? ControlMode::Adb : ControlMode::Window;
 
 	cfg.captureBackend = j.value("captureBackend", defaultBackendForPlatform(cfg.controlMode));
-	if (cfg.captureBackend == "adb")
-	{
-		cfg.controlMode = ControlMode::Adb;
-	}
+	if (cfg.captureBackend == "adb" && cfg.controlMode != ControlMode::Adb)
+		throw std::invalid_argument("Window target cannot use ADB capture");
 
 	cfg.inputMode = j.value("inputMode", cfg.inputMode);
 	cfg.windowTitle = j.value("windowName", j.value("windowTitle", std::string{}));
@@ -95,6 +83,7 @@ InstanceConfig InstanceConfig::fromJson(const nlohmann::json& j)
 	{
 		const auto& ocr = j["ocr"];
 		cfg.ocrHost = ocr.value("host", cfg.ocrHost);
+		cfg.ocrTimeoutMs = std::clamp(ocr.value("timeoutMs", cfg.ocrTimeoutMs), 100, 120000);
 		cfg.ocrPort = ocr.value("port", cfg.ocrPort);
 		cfg.ocrExecutable = ocr.value("executable", cfg.ocrExecutable);
 		cfg.ocrConfig = ocr.value("config", cfg.ocrConfig);
@@ -121,21 +110,31 @@ InstanceConfig InstanceConfig::fromJson(const nlohmann::json& j)
 	return cfg;
 }
 
+std::string InstanceConfig::defaultPath()
+{
+	if (const char* dir = std::getenv("ASE_CONFIG_DIR"); dir && *dir)
+		return (std::filesystem::path(dir) / "config.json").string();
+	const std::filesystem::path local("configs/local/config.json");
+	if (std::filesystem::exists(local) || std::filesystem::exists(local.parent_path() / ".initialized"))
+		return local.string();
+	return "configs/config.json";
+}
+
 InstanceConfig InstanceConfig::loadFromFile(const std::filesystem::path& path)
 {
 	std::ifstream file(path, std::ios::binary);
 	if (!file.is_open())
 	{
-		return InstanceConfig{};
+		throw std::runtime_error("Cannot open configuration: " + path.string());
 	}
 	try
 	{
 		nlohmann::json j = nlohmann::json::parse(file);
 		return fromJson(j);
 	}
-	catch (...)
+	catch (const std::exception& ex)
 	{
-		return InstanceConfig{};
+		throw std::runtime_error("Invalid configuration " + path.string() + ": " + ex.what());
 	}
 }
 
@@ -154,6 +153,7 @@ nlohmann::json InstanceConfig::toJson() const
 		{ "ocr", {
 			{ "host", ocrHost },
 			{ "port", ocrPort },
+			{ "timeoutMs", ocrTimeoutMs },
 			{ "executable", ocrExecutable },
 			{ "config", ocrConfig },
 			{ "autoStart", ocrAutoStart }

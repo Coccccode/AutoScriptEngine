@@ -57,7 +57,7 @@ flowchart TD
 | 停止 / 暂停信号 | `instanceKey`（配置路径） | `TaskControl` 按实例维护独立 `StopState`（`mutex` + `condition_variable`）；`sleepInterruptible` 与 `waitIfPaused` 在收到停止时**毫秒级唤醒**，绝不阻塞等待超时。 |
 | 日志输出 | `instanceKey` | `Logger::setCallback(key, cb)` 按实例路由，彻底移除全局 `std::cout.rdbuf()` 劫持，避免多线程悬空指针崩溃与日志串台。 |
 | 步骤事件 | `instanceKey` | `EventBus::setCallback(key, cb)` 推送 `step_started` / `step_matched` / `step_failed` / `watchdog_triggered` 到 Qt 信号，驱动 UI 实时高亮。 |
-| 帧缓存 | `instanceKey` | `FrameCache` 按实例维护 4 槽环形缓冲，采集线程与任务线程/预览线程解耦。 |
+| 帧缓存 | `instanceKey` | `FrameCache` 按实例维护 4 槽环形缓冲，输入和取帧按设备串行化。发送输入前清空缓存，避免继续使用旧画面。任务和预览独立持有采集服务，最后一个使用者退出时停止采集。 |
 | OCR 服务 | `host:port` | `OcrServicePool` 多实例共享同一 OCR 守护进程，避免端口冲突与每次任务冷启动。 |
 
 ### 2.3 视觉识别关键细节
@@ -78,9 +78,11 @@ flowchart TD
   - **X11 + XTest**：通过 `_NET_CLIENT_LIST` / `XQueryTree` 枚举窗口，`XGetImage` 截屏，`XTestFakeMotionEvent` / `XTestFakeButtonEvent` / `XTestFakeKeyEvent` 注入键鼠输入。
   - **Wayland 回退**：检测 `WAYLAND_DISPLAY` 时调用 `grim` / `gnome-screenshot` 截屏、`ydotool` 注入输入。
 - **ADB 常驻 Shell 通道**：
-  - 通过持久化 `adb shell` 管道直接写入 `input tap / swipe / keyevent / text`，免去每次操作拉起子进程的数百毫秒开销；管道断开自动重连或回退单次命令。
+  - 通过持久化 `adb shell` 管道直接写入 `input tap / swipe / keyevent / text`，发送前检查设备连接，管道断开后尝试重连或回退单次命令。持久管道写入成功只表示命令已提交。
 
 ### 2.5 pybind11 生命周期与 GIL 安全
 - 耗时 C++ 操作（`run_task`、`capture_png`、`test_step`、点击/滑动/休眠）均使用 `py::gil_scoped_release` 释放 GIL，保证 PySide6 界面流畅。
 - Python 回调（自定义 Action、Recognizer、LogCallback、EventCallback）执行前通过 `py::gil_scoped_acquire` 重新获取 GIL。
 - 模块注册了 `_cleanup` `py::capsule`，在 Python 解释器 `Py_Finalize()` 前自动注销所有保存在静态 `ActionRegistry` / `EventBus` / `Logger` 中的 `py::function`，彻底避免退出时 GIL 析构崩溃。
+
+- 设备注册表只在持有 GIL 时访问。任务、截图和步骤测试在释放 GIL 前获取共享设备快照，使用中拒绝更换配置。关闭时先请求停止，待活动操作退出后再释放设备、OCR 服务和回调。

@@ -336,6 +336,7 @@ class StepNodeItem(QGraphicsItem):
         self.step_id = step_id
         self.step_data = step_data
         self.is_entry = is_entry
+        self.breakpoint = False
         self.has_children = has_children
         self.collapsed_count = collapsed_count
         self._on_moved = on_moved
@@ -510,6 +511,9 @@ class StepNodeItem(QGraphicsItem):
         painter.setBrush(QColor("#FF453A"))
         painter.setPen(QPen(QColor("#18181A"), 1.8))
         painter.drawEllipse(self.fail_port_center(), self.PORT_RADIUS - 1.5, self.PORT_RADIUS - 1.5)
+
+        if self.breakpoint:
+            painter.drawEllipse(QPointF(3, 16), 6, 6)
 
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:
         if change == QGraphicsItem.ItemPositionHasChanged:
@@ -699,8 +703,23 @@ class WorkflowEditorDialog(QDialog):
         self._loading_form = False
         self._dirty = False
 
+        self.debug_requested = False
+        self._loading_global = False
+        self._global_errors: dict[str, str] = {}
+        self._wd_drafts: dict[int, str] = {}
+        self._drafts: dict[str, dict[str, str]] = {}
         self._build_ui()
         self._setup_shortcuts()
+        self.step_params_edit.textChanged.connect(self._apply_step_form)
+        self.rec_extra_json.textChanged.connect(self._apply_step_form)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        for field in (self.meta_name, self.meta_desc, self.def_ocr_cfg):
+            field.textChanged.connect(self._apply_global_form)
+        for field in (self.def_base_w, self.def_wd_steps, self.def_interval, self.def_timeout):
+            field.valueChanged.connect(self._apply_global_form)
+        self.meta_entry.currentTextChanged.connect(self._apply_global_form)
+        self.vars_table.itemChanged.connect(self._apply_vars_table)
+        self.wd_json_edit.textChanged.connect(self._on_save_watchdog)
 
         if initial_file and initial_file.exists():
             self.load_file(initial_file)
@@ -740,6 +759,9 @@ class WorkflowEditorDialog(QDialog):
             self.btn_redo.setEnabled(len(self._redo_stack) > 0)
 
     def undo(self) -> None:
+        if self.source_edit.hasFocus():
+            self.source_edit.undo()
+            return
         if not self._undo_stack:
             return
         self._redo_stack.append(self._capture_snapshot())
@@ -748,6 +770,9 @@ class WorkflowEditorDialog(QDialog):
         self._sync_undo_buttons()
 
     def redo(self) -> None:
+        if self.source_edit.hasFocus():
+            self.source_edit.redo()
+            return
         if not self._redo_stack:
             return
         self._undo_stack.append(self._capture_snapshot())
@@ -759,6 +784,7 @@ class WorkflowEditorDialog(QDialog):
         QShortcut(QKeySequence.Undo, self, activated=self.undo)
         QShortcut(QKeySequence.Redo, self, activated=self.redo)
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self, activated=self.redo)
+        QShortcut(QKeySequence("F9"), self, activated=self._toggle_breakpoint)
         QShortcut(QKeySequence.Save, self, activated=self._on_save)
 
     # -------------------------------------------------------------------------
@@ -845,6 +871,9 @@ class WorkflowEditorDialog(QDialog):
         self.btn_redo.setEnabled(False)
         self.btn_redo.clicked.connect(self.redo)
 
+        btn_debug = QPushButton("调试")
+        btn_debug.setToolTip("保存并在入口暂停，选中节点按 F9 切换断点")
+        btn_debug.clicked.connect(self._debug)
         btn_new = QPushButton("新建")
         btn_new.clicked.connect(self._on_new)
         btn_open = QPushButton("打开")
@@ -887,6 +916,7 @@ class WorkflowEditorDialog(QDialog):
             btn_fit,
             btn_new,
             btn_open,
+            btn_debug,
             btn_save_as,
             btn_save,
         ):
@@ -904,6 +934,7 @@ class WorkflowEditorDialog(QDialog):
         gl.setSpacing(6)
         self.scene = QGraphicsScene(self)
         self.graph_view = WorkflowGraphView(self.scene)
+        self._graph_controls = (self.graph_view, btn_add, btn_dup, btn_del, btn_expand, btn_layout)
         self.graph_view.node_context_requested.connect(self._on_node_context_menu)
         self.graph_view.edge_context_requested.connect(self._on_edge_context_menu)
         self.graph_view.wire_connected.connect(self._on_wire_connected)
@@ -1076,12 +1107,27 @@ class WorkflowEditorDialog(QDialog):
         row_t1 = QHBoxLayout()
         self.sp_timeout = QSpinBox(); self.sp_timeout.setRange(-1, 600000); self.sp_timeout.setSpecialValueText("默认")
         self.sp_interval = QSpinBox(); self.sp_interval.setRange(-1, 60000); self.sp_interval.setSpecialValueText("默认")
-        self.sp_retries = QSpinBox(); self.sp_retries.setRange(0, 100)
+        self.sp_retries = QSpinBox(); self.sp_retries.setRange(-1, 1000); self.sp_retries.setSpecialValueText("继承")
         for sp in (self.sp_timeout, self.sp_interval, self.sp_retries):
             sp.valueChanged.connect(self._apply_step_form)
         row_t1.addWidget(QLabel("超时ms")); row_t1.addWidget(self.sp_timeout)
         row_t1.addWidget(QLabel("间隔ms")); row_t1.addWidget(self.sp_interval)
         row_t1.addWidget(QLabel("重试")); row_t1.addWidget(self.sp_retries)
+
+        retry_row = QHBoxLayout()
+        self.retry_fields = {}
+        for key, label in (("retryDelayMs", "重试ms"), ("retryBackoff", "倍率"), ("maxRetryDelayMs", "上限ms")):
+            spin = QDoubleSpinBox() if key == "retryBackoff" else QSpinBox()
+            if key == "retryBackoff":
+                spin.setRange(0, 1000)
+            else:
+                spin.setRange(-1, 2147483647)
+            spin.setSpecialValueText("继承")
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(self._apply_step_form)
+            self.retry_fields[key] = spin
+            retry_row.addWidget(QLabel(label))
+            retry_row.addWidget(spin)
 
         row_t2 = QHBoxLayout()
         self.sp_before = QSpinBox(); self.sp_before.setRange(0, 600000)
@@ -1102,6 +1148,7 @@ class WorkflowEditorDialog(QDialog):
         row_t3.addWidget(QLabel("dy")); row_t3.addWidget(self.sp_off_y)
 
         tf.addRow(row_t1)
+        tf.addRow(retry_row)
         tf.addRow(row_t2)
         tf.addRow(row_t3)
         layout.addWidget(timing_group)
@@ -1166,7 +1213,7 @@ class WorkflowEditorDialog(QDialog):
         self.def_interval = QSpinBox(); self.def_interval.setRange(50, 60000); self.def_interval.setValue(500)
         self.def_ocr_cfg = QLineEdit("config_chinese.txt")
         self.def_base_w = QSpinBox(); self.def_base_w.setRange(0, 7680); self.def_base_w.setValue(1280)
-        self.def_wd_steps = QSpinBox(); self.def_wd_steps.setRange(1, 1000); self.def_wd_steps.setValue(5)
+        self.def_wd_steps = QSpinBox(); self.def_wd_steps.setRange(0, 1000); self.def_wd_steps.setValue(5)
 
         btn_apply_meta = QPushButton("应用全局配置")
         set_button_style(btn_apply_meta, "primary")
@@ -1233,7 +1280,7 @@ class WorkflowEditorDialog(QDialog):
         set_button_style(b_apply, "primary")
         b_apply.clicked.connect(self._apply_source_json)
         b_fmt = QPushButton("格式化 JSON")
-        b_fmt.clicked.connect(self._sync_source_view)
+        b_fmt.clicked.connect(self._apply_source_json)
         bar.addWidget(b_apply)
         bar.addWidget(b_fmt)
         bar.addStretch(1)
@@ -1241,6 +1288,8 @@ class WorkflowEditorDialog(QDialog):
 
         self.source_edit = QPlainTextEdit()
         self.source_edit.setObjectName("logView")
+        self.source_edit.textChanged.connect(self._on_source_changed)
+        self.source_edit.document().modificationChanged.connect(self._source_mode)
         layout.addWidget(self.source_edit, 3)
 
         self.validation_output = QPlainTextEdit()
@@ -1263,21 +1312,51 @@ class WorkflowEditorDialog(QDialog):
         self._dirty = False
         self._node_positions.clear()
         self._collapsed_roots.clear()
+        self.source_edit.document().setModified(False)
+        self._drafts.clear()
+        self._global_errors.clear()
+        self._wd_drafts.clear()
         self._undo_stack.clear()
         self._redo_stack.clear()
         self._selected_step_id = None
         self._sync_undo_buttons()
         self._refresh_all(auto_layout=True)
 
+    def _confirm_discard(self) -> bool:
+        if not self._dirty and not self.source_edit.document().isModified():
+            return True
+        choice = QMessageBox.question(
+            self, "尚未保存", "保存当前流程的更改吗？",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save,
+        )
+        if choice == QMessageBox.Save:
+            self._on_save()
+            return not self._dirty and not self.source_edit.document().isModified()
+        return choice == QMessageBox.Discard
+
+    def reject(self) -> None:
+        if self._confirm_discard():
+            super().reject()
+
     def _on_new(self) -> None:
+        if not self._confirm_discard():
+            return
         name, ok = QInputDialog.getText(self, "新建任务", "输入任务名称:", text="NewTask")
         if not ok or not name.strip():
             return
-        self._current_file = TASKS_DIR / f"{name.strip()}.json"
+        new_path = TASKS_DIR / f"{name.strip()}.json"
+        if new_path.exists() or new_path.parent != TASKS_DIR:
+            QMessageBox.warning(self, "无法新建", "请使用未占用的任务文件名。")
+            return
+        self._current_file = new_path
         self._data = _new_empty_task(name.strip())
         self._dirty = True
         self._node_positions.clear()
         self._collapsed_roots.clear()
+        self.source_edit.document().setModified(False)
+        self._drafts.clear()
+        self._global_errors.clear()
+        self._wd_drafts.clear()
         self._undo_stack.clear()
         self._redo_stack.clear()
         self._selected_step_id = "step_1"
@@ -1285,54 +1364,111 @@ class WorkflowEditorDialog(QDialog):
         self._refresh_all(auto_layout=True)
 
     def _on_open(self) -> None:
+        if not self._confirm_discard():
+            return
         path_str, _ = QFileDialog.getOpenFileName(
             self, "打开任务 JSON", str(TASKS_DIR), "JSON 文件 (*.json)"
         )
         if path_str:
             self.load_file(Path(path_str))
 
-    def _on_save(self) -> None:
-        if self._current_file is None:
-            self._on_save_as()
+    def _debug(self) -> None:
+        if not self._on_save():
             return
-        save_json(self._current_file, self._data)
+        if self._current_file.parent.resolve() != TASKS_DIR.resolve():
+            QMessageBox.warning(self, "无法调试", "请先将任务另存到 tasks 目录。")
+            return
+        if not self._run_validation()[0]:
+            self.tabs.setCurrentIndex(2)
+            return
+        self.debug_requested = True
+        self.accept()
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index != 2 and self.source_edit.document().isModified():
+            if not self._apply_source_json():
+                self.tabs.setCurrentIndex(2)
+
+    def _on_save(self) -> bool:
+        if self._current_file is None:
+            return self._on_save_as()
+        if self.source_edit.document().isModified():
+            if not self._apply_source_json():
+                return False
+        else:
+            self._apply_step_form()
+        if self._drafts or self._global_errors:
+            self._run_validation_and_show()
+            return False
+        try:
+            save_json(self._current_file, self._data)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "保存失败", str(exc))
+            return False
         self._dirty = False
         self._update_title_bar()
         self._run_validation()
-        self.task_saved.emit(self._current_file.name)
+        if self._current_file.parent.resolve() == TASKS_DIR.resolve():
+            self.task_saved.emit(self._current_file.name)
+        return True
 
-    def _on_save_as(self) -> None:
+    def _on_save_as(self) -> bool:
         default_dir = str(self._current_file or (TASKS_DIR / f"{self._data.get('name', 'task')}.json"))
         path_str, _ = QFileDialog.getSaveFileName(
             self, "另存为任务 JSON", default_dir, "JSON 文件 (*.json)"
         )
         if not path_str:
-            return
+            return False
         path = Path(path_str)
         if path.suffix.lower() != ".json":
             path = path.with_suffix(".json")
+        previous = self._current_file
         self._current_file = path
-        self._on_save()
+        if self._on_save():
+            return True
+        self._current_file = previous
+        self._update_title_bar()
+        return False
 
     def _update_title_bar(self) -> None:
         fname = self._current_file.name if self._current_file else "未命名.json"
         star = " *" if self._dirty else ""
         self.file_label.setText(f"{fname}{star}")
 
+    def _source_mode(self, editing: bool) -> None:
+        for control in self._graph_controls:
+            control.setEnabled(not editing)
+
+    def _on_source_changed(self) -> None:
+        if self.source_edit.document().isModified():
+            self._dirty = True
+            self._update_title_bar()
+            self._run_validation()
+
     def _run_validation(self) -> tuple[bool, list[str], list[str]]:
-        if self._current_file and self._current_file.exists() and not self._dirty:
+        editing_source = self.source_edit.document().isModified()
+        if self._current_file and self._current_file.exists() and not self._dirty and not editing_source:
             ok, errors, warnings = validate_task(self._current_file)
         else:
             try:
                 from tools.validate_tasks import validate_task_data
 
-                res = validate_task_data(self._data, ROOT)
+                data = json.loads(self.source_edit.toPlainText()) if editing_source else self._data
+                res = validate_task_data(data, base_dir=ROOT)
                 errors = list(res.get("errors", []))
                 warnings = list(res.get("warnings", []))
                 ok = bool(res.get("ok", len(errors) == 0))
-            except Exception:
-                errors, warnings, ok = [], [], True
+            except json.JSONDecodeError as exc:
+                errors, warnings, ok = [f"JSON 第 {exc.lineno} 行第 {exc.colno} 列: {exc.msg}"], [], False
+            except Exception as exc:
+                errors, warnings, ok = [f"校验器异常: {exc}"], [], False
 
+        if self._global_errors:
+            errors.extend(self._global_errors.values())
+            ok = False
+        for sid, fields in self._drafts.items():
+            errors.append(f"steps.{sid} · {fields['error']}")
+            ok = False
         lines: list[str] = []
         if ok and not warnings:
             set_badge_style(self.val_badge, "ok")
@@ -1455,6 +1591,7 @@ class WorkflowEditorDialog(QDialog):
                 on_selected=self._on_node_selected,
                 on_toggle_collapse=self._toggle_collapse_node,
             )
+            node.breakpoint = sid in self._breakpoints()
             node.setPos(self._node_positions.get(sid, QPointF(0, 0)))
             self.scene.addItem(node)
             self._nodes[sid] = node
@@ -1570,12 +1707,36 @@ class WorkflowEditorDialog(QDialog):
         self._selected_step_id = step_id
         self._populate_step_form(step_id)
 
+    def _breakpoints(self) -> list[str]:
+        points = self._data.get("breakpoints")
+        return list(points) if isinstance(points, list) else []
+
+    def _toggle_breakpoint(self) -> None:
+        sid = self._selected_step_id
+        if not sid or self.source_edit.document().isModified():
+            return
+        self._push_undo()
+        points = self._breakpoints()
+        if sid in points:
+            points.remove(sid)
+        else:
+            points.append(sid)
+        self._data["breakpoints"] = points
+        self._dirty = True
+        self._update_title_bar()
+        if sid in self._nodes:
+            self._nodes[sid].breakpoint = sid in points
+            self._nodes[sid].update()
+        self._sync_source_view()
+        self._run_validation()
+
     def _on_node_context_menu(self, step_id: str, global_pos: QPointF) -> None:
         self._selected_step_id = step_id
         if step_id in self._nodes:
             self.scene.clearSelection()
             self._nodes[step_id].setSelected(True)
         menu = QMenu(self)
+        act_break = menu.addAction("移除断点 (F9)" if step_id in self._breakpoints() else "添加断点 (F9)")
         act_entry = menu.addAction("设为入口步骤 (entry)")
         is_collapsed = step_id in self._collapsed_roots
         act_collapse = menu.addAction("展开下游子图" if is_collapsed else "折叠下游子图")
@@ -1584,7 +1745,9 @@ class WorkflowEditorDialog(QDialog):
         act_dup = menu.addAction("复制此步骤")
         act_del = menu.addAction("删除此步骤")
         chosen = menu.exec(global_pos.toPoint())
-        if chosen == act_entry:
+        if chosen == act_break:
+            self._toggle_breakpoint()
+        elif chosen == act_entry:
             self._on_set_selected_as_entry()
         elif chosen == act_collapse:
             self._toggle_collapse_node(step_id)
@@ -1643,6 +1806,23 @@ class WorkflowEditorDialog(QDialog):
         self._dirty = True
         self._refresh_all(auto_layout=False)
 
+    def _transition_holders(self, steps):
+        for step in steps.values():
+            if not isinstance(step, dict):
+                continue
+            yield step, TRANSITION_KEYS
+            params = step.get("params")
+            if isinstance(params, dict):
+                if step.get("action") == "branch":
+                    yield params, ("onTrue", "onFalse")
+                elif step.get("action") == "loop":
+                    yield params, ("body",)
+        watchdogs = self._data.get("watchdogs")
+        if isinstance(watchdogs, list):
+            for watchdog in watchdogs:
+                if isinstance(watchdog, dict):
+                    yield watchdog, ("next",)
+
     def _on_delete_step(self) -> None:
         steps = self._data.get("steps") or {}
         if not self._selected_step_id or self._selected_step_id not in steps:
@@ -1653,13 +1833,18 @@ class WorkflowEditorDialog(QDialog):
         self._push_undo()
         sid = self._selected_step_id
         del steps[sid]
+        self._drafts.pop(sid, None)
+        if sid in self._breakpoints():
+            self._data["breakpoints"] = [x for x in self._breakpoints() if x != sid]
+        if isinstance(self._data.get("entry"), list):
+            self._data["entry"] = [x for x in self._data["entry"] if x != sid] or next(iter(steps))
         self._node_positions.pop(sid, None)
         self._collapsed_roots.discard(sid)
-        for sdata in steps.values():
-            if not isinstance(sdata, dict):
-                continue
-            for key in TRANSITION_KEYS:
-                if key in sdata and isinstance(sdata[key], list):
+        for sdata, keys in self._transition_holders(steps):
+            for key in keys:
+                if sdata.get(key) == sid:
+                    sdata[key] = []
+                elif key in sdata and isinstance(sdata[key], list):
                     sdata[key] = [x for x in sdata[key] if x != sid]
         if self._data.get("entry") == sid:
             self._data["entry"] = next(iter(steps.keys()))
@@ -1683,15 +1868,17 @@ class WorkflowEditorDialog(QDialog):
         for k, v in steps.items():
             rebuilt[new_id if k == old_id else k] = v
         self._data["steps"] = rebuilt
+        if old_id in self._drafts:
+            self._drafts[new_id] = self._drafts.pop(old_id)
+        if old_id in self._breakpoints():
+            self._data["breakpoints"] = [new_id if x == old_id else x for x in self._breakpoints()]
 
         if self._data.get("entry") == old_id:
             self._data["entry"] = new_id
         elif isinstance(self._data.get("entry"), list):
             self._data["entry"] = [new_id if x == old_id else x for x in self._data["entry"]]
-        for sdata in rebuilt.values():
-            if not isinstance(sdata, dict):
-                continue
-            for key in TRANSITION_KEYS:
+        for sdata, keys in self._transition_holders(rebuilt):
+            for key in keys:
                 val = sdata.get(key)
                 if val == old_id:
                     sdata[key] = new_id
@@ -1721,7 +1908,11 @@ class WorkflowEditorDialog(QDialog):
 
     def _refresh_all(self, auto_layout: bool = False) -> None:
         self._update_title_bar()
-        self._populate_global_form()
+        self._loading_global = True
+        try:
+            self._populate_global_form()
+        finally:
+            self._loading_global = False
         self._refresh_step_pickers()
         self._rebuild_graph(auto_layout=auto_layout)
         if self._selected_step_id:
@@ -1739,7 +1930,8 @@ class WorkflowEditorDialog(QDialog):
             picker.addItems(step_ids)
             picker.blockSignals(False)
 
-        var_keys = [f"$vars.{k}" for k in (self._data.get("vars") or {}).keys()]
+        variables = self._data.get("vars")
+        var_keys = [f"$vars.{k}" for k in variables] if isinstance(variables, dict) else []
         self.rec_var_ref.blockSignals(True)
         cur = self.rec_var_ref.currentText()
         self.rec_var_ref.clear()
@@ -1757,6 +1949,15 @@ class WorkflowEditorDialog(QDialog):
             items.append(target)
         edit.setText(", ".join(items))
         self._apply_step_form()
+
+    def _numeric(self, value, fallback, cast=int):
+        if isinstance(value, str) and value.startswith("$vars."):
+            variables = self._data.get("vars")
+            value = variables.get(value[6:]) if isinstance(variables, dict) else None
+        try:
+            return cast(value)
+        except (TypeError, ValueError, OverflowError):
+            return fallback
 
     def _populate_step_form(self, step_id: str) -> None:
         steps = self._data.get("steps") or {}
@@ -1786,12 +1987,12 @@ class WorkflowEditorDialog(QDialog):
                 self.rec_type_combo.setCurrentText(rtype)
                 self.rec_invert.setChecked(bool(rec.get("invert", False)))
                 self.rec_template_edit.setText(str(rec.get("template", "")))
-                self.rec_threshold.setValue(float(rec.get("threshold", 0.89)))
+                self.rec_threshold.setValue(self._numeric(rec.get("threshold", 0.89), 0.89, float))
                 self.rec_method.setCurrentText(str(rec.get("method", "ccoeff_normed")))
                 self.rec_use_mask.setChecked(bool(rec.get("useMask", False)))
                 self.rec_grayscale.setChecked(bool(rec.get("grayscale", False)))
-                self.rec_ocr_text.setText(str(rec.get("text", "")))
-                self.rec_min_score.setValue(float(rec.get("minScore", 0.5)))
+                self.rec_ocr_text.setText(str(rec.get("text", rec.get("target", ""))))
+                self.rec_min_score.setValue(self._numeric(rec.get("minScore", 0.5), 0.5, float))
                 self.rec_regex.setChecked(bool(rec.get("regex", False)))
 
                 if rtype == "direct":
@@ -1809,25 +2010,28 @@ class WorkflowEditorDialog(QDialog):
                 roi = rec.get("roi")
                 if isinstance(roi, dict) and roi:
                     self.roi_use.setChecked(True)
-                    self.roi_x.setValue(float(roi.get("x", roi.get("xRatio", 0.0))))
-                    self.roi_y.setValue(float(roi.get("y", roi.get("yRatio", 0.0))))
-                    self.roi_w.setValue(float(roi.get("w", roi.get("width", roi.get("widthRatio", 1.0)))))
-                    self.roi_h.setValue(float(roi.get("h", roi.get("height", roi.get("heightRatio", 1.0)))))
+                    self.roi_x.setValue(self._numeric(roi.get("x", roi.get("xRatio", 0.0)), 0, float))
+                    self.roi_y.setValue(self._numeric(roi.get("y", roi.get("yRatio", 0.0)), 0, float))
+                    self.roi_w.setValue(self._numeric(roi.get("w", roi.get("width", roi.get("widthRatio", 1.0))), 1, float))
+                    self.roi_h.setValue(self._numeric(roi.get("h", roi.get("height", roi.get("heightRatio", 1.0))), 1, float))
             else:
                 self.rec_type_combo.setCurrentText("(无)")
 
             self._update_rec_field_visibility()
+            self._loaded_rec_fields = self._recognizer_fields()
 
-            self.sp_timeout.setValue(int(step["timeoutMs"]) if "timeoutMs" in step else -1)
-            self.sp_interval.setValue(int(step["intervalMs"]) if "intervalMs" in step else -1)
-            self.sp_retries.setValue(int(step.get("retries", 0)))
-            self.sp_before.setValue(int(step.get("beforeDelayMs", 0)))
-            self.sp_after.setValue(int(step.get("afterDelayMs", 0)))
-            self.sp_repeat.setValue(int(step.get("repeat", 1)))
+            self.sp_timeout.setValue(self._numeric(step.get("timeoutMs"), -1))
+            self.sp_interval.setValue(self._numeric(step.get("intervalMs"), -1))
+            self.sp_retries.setValue(self._numeric(step.get("retries"), -1))
+            for key, spin in self.retry_fields.items():
+                spin.setValue(self._numeric(step.get(key), spin.minimum(), float if key == "retryBackoff" else int))
+            self.sp_before.setValue(self._numeric(step.get("beforeDelayMs", 0), 0, int))
+            self.sp_after.setValue(self._numeric(step.get("afterDelayMs", 0), 0, int))
+            self.sp_repeat.setValue(self._numeric(step.get("repeat", 1), 1, int))
             offset = step.get("offset")
             if isinstance(offset, list) and len(offset) == 2:
-                self.sp_off_x.setValue(int(offset[0]))
-                self.sp_off_y.setValue(int(offset[1]))
+                self.sp_off_x.setValue(self._numeric(offset[0], 0))
+                self.sp_off_y.setValue(self._numeric(offset[1], 0))
             else:
                 self.sp_off_x.setValue(0)
                 self.sp_off_y.setValue(0)
@@ -1837,8 +2041,14 @@ class WorkflowEditorDialog(QDialog):
 
             params = step.get("params")
             self.step_params_edit.setPlainText(
-                json.dumps(params, ensure_ascii=False, indent=2) if isinstance(params, dict) and params else ""
+                json.dumps(params, ensure_ascii=False, indent=2) if params is not None else ""
             )
+            self._loaded_fields = self._step_fields()
+            if step_id in self._drafts:
+                draft = self._drafts[step_id]
+                self.step_params_edit.setPlainText(draft["params"])
+                self.rec_extra_json.setPlainText(draft["recognizer"])
+                self.rec_direct_edit.setText(draft["direct"])
         finally:
             self._loading_form = False
 
@@ -1874,14 +2084,55 @@ class WorkflowEditorDialog(QDialog):
         self.rec_invert.setEnabled(has_rec)
         self.roi_use.setEnabled(has_rec and not is_direct)
 
+    def _recognizer_fields(self) -> tuple[Any, ...]:
+        # Compare displayed values, not the serialized JSON. Spin boxes round numbers
+        # and cannot represent every valid plugin field, alias or unit.
+        return (
+            self.rec_type_combo.currentText(), self.rec_var_ref.currentText(),
+            self.rec_template_edit.text(), self.rec_threshold.value(), self.rec_method.currentText(),
+            self.rec_use_mask.isChecked(), self.rec_grayscale.isChecked(), self.rec_invert.isChecked(),
+            self.rec_ocr_text.text(), self.rec_min_score.value(), self.rec_regex.isChecked(),
+            self.rec_direct_edit.text(), self.rec_direct_random.isChecked(), self.rec_extra_json.toPlainText(),
+            self.roi_use.isChecked(), self.roi_x.value(), self.roi_y.value(), self.roi_w.value(), self.roi_h.value(),
+        )
+
+    def _step_fields(self) -> dict[str, Any]:
+        return {
+            "description": self.step_desc_edit.text(), "enabled": self.step_enabled_chk.isChecked(),
+            "action": self.step_action_combo.currentText(), "params": self.step_params_edit.toPlainText(),
+            "timeoutMs": self.sp_timeout.value(), "intervalMs": self.sp_interval.value(),
+            "retries": self.sp_retries.value(), "beforeDelayMs": self.sp_before.value(),
+            "afterDelayMs": self.sp_after.value(), "repeat": self.sp_repeat.value(),
+            "offset": (self.sp_off_x.value(), self.sp_off_y.value()),
+            **{key: spin.value() for key, spin in self.retry_fields.items()},
+            **{key: edit.text() for key, edit in self.trans_edits.items()},
+        }
+
+    def _invalid_form(self, error: str) -> None:
+        self._drafts[self._selected_step_id] = {
+            "error": error, "params": self.step_params_edit.toPlainText(),
+            "recognizer": self.rec_extra_json.toPlainText(), "direct": self.rec_direct_edit.text(),
+        }
+        self._dirty = True
+        self._update_title_bar()
+        self._run_validation()
+
+    @staticmethod
+    def _preserve_field(target, original, key):
+        if key in original:
+            target[key] = original[key]
+        else:
+            target.pop(key, None)
+
     def _apply_step_form(self) -> None:
-        if self._loading_form or not self._selected_step_id:
+        if self._loading_form or not self._selected_step_id or self.source_edit.document().isModified():
             return
         steps = self._data.get("steps") or {}
         step = steps.get(self._selected_step_id)
         if not isinstance(step, dict):
             return
 
+        fields = self._step_fields()
         before_step = copy.deepcopy(step)
         updated = copy.deepcopy(step)
 
@@ -1899,7 +2150,10 @@ class WorkflowEditorDialog(QDialog):
         updated["action"] = self.step_action_combo.currentText().strip() or "noop"
 
         rtype = self.rec_type_combo.currentText()
-        if rtype == "(无)":
+        rec_fields = self._recognizer_fields()
+        if rec_fields == getattr(self, "_loaded_rec_fields", None):
+            pass  # Unrelated edit. Preserve the original recognizer exactly.
+        elif rtype == "(无)":
             updated.pop("recognizer", None)
         elif rtype == "$vars 引用":
             ref = self.rec_var_ref.currentText().strip()
@@ -1910,16 +2164,21 @@ class WorkflowEditorDialog(QDialog):
             if raw:
                 try:
                     parsed = json.loads(raw)
-                    if isinstance(parsed, dict):
-                        parsed.setdefault("type", rtype)
-                        updated["recognizer"] = parsed
-                except Exception:
-                    pass
+                    if not isinstance(parsed, dict):
+                        raise ValueError("需要 JSON 对象")
+                    parsed.setdefault("type", rtype)
+                    updated["recognizer"] = parsed
+                except ValueError as exc:
+                    return self._invalid_form(f"recognizer · {exc}")
             else:
                 updated["recognizer"] = {"type": rtype}
         else:
             old_rec = updated.get("recognizer") if isinstance(updated.get("recognizer"), dict) else {}
-            rec: dict[str, Any] = {"type": rtype}
+            same_type = old_rec.get("type", "template") == rtype
+            rec: dict[str, Any] = copy.deepcopy(old_rec) if same_type else {}
+            rec["type"] = rtype
+            for flag in ("invert", "regex", "useMask", "grayscale"):
+                rec.pop(flag, None)
             if rtype in ("template", "multi_template"):
                 rec["template"] = self.rec_template_edit.text().strip()
                 rec["threshold"] = round(self.rec_threshold.value(), 4)
@@ -1934,6 +2193,8 @@ class WorkflowEditorDialog(QDialog):
                 if self.rec_regex.isChecked():
                     rec["regex"] = True
             elif rtype == "direct":
+                for key in ("box", "x", "y", "random"):
+                    rec.pop(key, None)
                 nums = []
                 for p in self.rec_direct_edit.text().split(","):
                     p = p.strip()
@@ -1941,7 +2202,9 @@ class WorkflowEditorDialog(QDialog):
                         try:
                             nums.append(float(p) if "." in p else int(p))
                         except ValueError:
-                            pass
+                            return self._invalid_form("direct 坐标必须为数字")
+                if len(nums) not in (2, 4):
+                    return self._invalid_form("direct 需要两个坐标或四个矩形参数")
                 if len(nums) == 4:
                     rec["box"] = nums
                     rec["random"] = self.rec_direct_random.isChecked()
@@ -1959,9 +2222,23 @@ class WorkflowEditorDialog(QDialog):
                     "w": round(self.roi_w.value(), 4),
                     "h": round(self.roi_h.value(), 4),
                 }
-            elif isinstance(old_rec.get("roi"), str):
-                rec["roi"] = old_rec["roi"]
+                if same_type and isinstance(old_rec.get("roi"), dict) and "unit" in old_rec["roi"]:
+                    rec["roi"]["unit"] = old_rec["roi"]["unit"]
+            elif not isinstance(old_rec.get("roi"), str):
+                rec.pop("roi", None)
 
+            if same_type and self._loaded_rec_fields[0] == rtype:
+                # A change to one widget must not round or normalize neighboring fields.
+                for key, indices in {
+                    "template": (2,), "threshold": (3,), "method": (4,), "useMask": (5,),
+                    "grayscale": (6,), "invert": (7,), "text": (8,), "minScore": (9,),
+                    "regex": (10,), "box": (11,), "x": (11,), "y": (11,),
+                    "random": (11, 12), "roi": (14, 15, 16, 17, 18),
+                }.items():
+                    if all(rec_fields[i] == self._loaded_rec_fields[i] for i in indices):
+                        self._preserve_field(rec, old_rec, key)
+                if "target" in old_rec and "text" not in old_rec and "text" in rec:
+                    rec["target"] = rec.pop("text")
             updated["recognizer"] = rec
 
         if self.sp_timeout.value() >= 0:
@@ -1972,10 +2249,15 @@ class WorkflowEditorDialog(QDialog):
             updated["intervalMs"] = self.sp_interval.value()
         else:
             updated.pop("intervalMs", None)
-        if self.sp_retries.value() > 0:
+        if self.sp_retries.value() >= 0:
             updated["retries"] = self.sp_retries.value()
         else:
             updated.pop("retries", None)
+        for key, spin in self.retry_fields.items():
+            if spin.value() == spin.minimum():
+                updated.pop(key, None)
+            else:
+                updated[key] = spin.value()
         if self.sp_before.value() > 0:
             updated["beforeDelayMs"] = self.sp_before.value()
         else:
@@ -2000,25 +2282,40 @@ class WorkflowEditorDialog(QDialog):
             else:
                 updated.pop(key, None)
 
-        raw_params = self.step_params_edit.toPlainText().strip()
-        if raw_params:
-            try:
-                parsed_params = json.loads(raw_params)
-                if isinstance(parsed_params, dict):
-                    updated["params"] = parsed_params
-            except Exception:
-                pass
-        else:
-            updated.pop("params", None)
-
+        if fields["params"] != self._loaded_fields["params"]:
+            raw_params = fields["params"].strip()
+            if raw_params:
+                try:
+                    params = json.loads(raw_params)
+                    if not isinstance(params, dict) and not (isinstance(params, str) and params.startswith("$vars.")):
+                        raise ValueError("需要 JSON 对象或 $vars 引用")
+                    updated["params"] = params
+                except ValueError as exc:
+                    return self._invalid_form(f"params · {exc}")
+            else:
+                updated.pop("params", None)
+        was_invalid = self._drafts.pop(self._selected_step_id, None)
+        for key, value in fields.items():
+            if self._loaded_fields[key] == value:
+                self._preserve_field(updated, step, key)
+        self._loaded_fields = fields
+        self._loaded_rec_fields = rec_fields
         if updated == before_step:
+            if was_invalid:
+                self._run_validation()
             return
 
         self._push_undo()
         steps[self._selected_step_id] = updated
         self._dirty = True
         self._update_title_bar()
-        self._rebuild_graph(auto_layout=False)
+        if self.sender() in (self.step_params_edit, self.rec_extra_json):
+            node = self._nodes.get(self._selected_step_id)
+            if node:
+                node.step_data = updated
+                node.update()
+        else:
+            self._rebuild_graph(auto_layout=False)
         self._sync_source_view()
         self._run_validation()
 
@@ -2047,10 +2344,10 @@ class WorkflowEditorDialog(QDialog):
             return
         self._loading_form = True
         self.roi_use.setChecked(True)
-        self.roi_x.setValue(float(roi.get("x", 0.0)))
-        self.roi_y.setValue(float(roi.get("y", 0.0)))
-        self.roi_w.setValue(float(roi.get("w", 1.0)))
-        self.roi_h.setValue(float(roi.get("h", 1.0)))
+        self.roi_x.setValue(self._numeric(roi.get("x", 0.0), 0, float))
+        self.roi_y.setValue(self._numeric(roi.get("y", 0.0), 0, float))
+        self.roi_w.setValue(self._numeric(roi.get("w", 1.0), 1, float))
+        self.roi_h.setValue(self._numeric(roi.get("h", 1.0), 1, float))
         self._loading_form = False
         self._apply_step_form()
 
@@ -2071,19 +2368,20 @@ class WorkflowEditorDialog(QDialog):
         self.meta_entry.blockSignals(False)
 
         defs = self._data.get("defaults") if isinstance(self._data.get("defaults"), dict) else {}
-        self.def_timeout.setValue(int(defs.get("timeoutMs", 10000)))
-        self.def_interval.setValue(int(defs.get("intervalMs", 500)))
+        self.def_timeout.setValue(self._numeric(defs.get("timeoutMs", 10000), 10000, int))
+        self.def_interval.setValue(self._numeric(defs.get("intervalMs", 500), 500, int))
         self.def_ocr_cfg.setText(str(defs.get("ocrConfig", "config_chinese.txt")))
-        self.def_base_w.setValue(int(defs.get("baseWidth", 1280)))
-        self.def_wd_steps.setValue(int(defs.get("watchdogIntervalSteps", 5)))
+        self.def_base_w.setValue(self._numeric(defs.get("baseWidth", 1280), 1280, int))
+        self.def_wd_steps.setValue(self._numeric(defs.get("watchdogIntervalSteps", 5), 5, int))
 
         vars_dict = self._data.get("vars") if isinstance(self._data.get("vars"), dict) else {}
-        self.vars_table.setRowCount(0)
-        for k, v in vars_dict.items():
-            row = self.vars_table.rowCount()
-            self.vars_table.insertRow(row)
-            self.vars_table.setItem(row, 0, QTableWidgetItem(str(k)))
-            self.vars_table.setItem(row, 1, QTableWidgetItem(json.dumps(v, ensure_ascii=False)))
+        if "vars" not in self._global_errors:
+            self.vars_table.setRowCount(0)
+            for k, v in vars_dict.items():
+                row = self.vars_table.rowCount()
+                self.vars_table.insertRow(row)
+                self.vars_table.setItem(row, 0, QTableWidgetItem(str(k)))
+                self.vars_table.setItem(row, 1, QTableWidgetItem(json.dumps(v, ensure_ascii=False)))
 
         self.wd_list.blockSignals(True)
         self.wd_list.clear()
@@ -2094,29 +2392,57 @@ class WorkflowEditorDialog(QDialog):
                 prio = wd.get("priority", 0)
                 act = wd.get("action", "click")
                 self.wd_list.addItem(QListWidgetItem(f"[P{prio}] {name} ({act})"))
+            else:
+                self.wd_list.addItem(f"watchdog_{idx + 1} · 格式错误")
         self.wd_list.blockSignals(False)
         if wds:
             self.wd_list.setCurrentRow(0)
             self._on_watchdog_selected(0)
         else:
             self.wd_json_edit.setPlainText("")
+        self._loaded_globals = self._global_fields()
 
-    def _apply_global_form(self) -> None:
-        self._push_undo()
-        self._data["name"] = self.meta_name.text().strip() or "UnnamedTask"
-        self._data["description"] = self.meta_desc.text().strip()
-        entry_txt = self.meta_entry.currentText().strip()
-        entry_list = _parse_csv_steps(entry_txt)
-        self._data["entry"] = entry_list[0] if len(entry_list) == 1 else entry_list
-        self._data["defaults"] = {
+    def _global_fields(self):
+        return {
+            "name": self.meta_name.text(),
+            "description": self.meta_desc.text(),
+            "entry": self.meta_entry.currentText(),
             "timeoutMs": self.def_timeout.value(),
             "intervalMs": self.def_interval.value(),
-            "ocrConfig": self.def_ocr_cfg.text().strip() or "config_chinese.txt",
+            "ocrConfig": self.def_ocr_cfg.text(),
             "baseWidth": self.def_base_w.value(),
             "watchdogIntervalSteps": self.def_wd_steps.value(),
         }
+
+    def _global_change(self):
         self._dirty = True
-        self._refresh_all(auto_layout=False)
+        self._update_title_bar()
+        self._sync_source_view()
+        self._run_validation()
+
+    def _apply_global_form(self) -> None:
+        if self._loading_global:
+            return
+        fields = self._global_fields()
+        changes = {k: v for k, v in fields.items() if self._loaded_globals[k] != v}
+        if not changes:
+            return
+        self._push_undo()
+        for key, value in changes.items():
+            if key == "entry":
+                entries = _parse_csv_steps(value)
+                self._data[key] = entries[0] if len(entries) == 1 else entries
+                for sid, node in self._nodes.items():
+                    node.is_entry = sid in entries
+                    node.update()
+            elif key in ("name", "description"):
+                self._data[key] = value
+            else:
+                if not isinstance(self._data.get("defaults"), dict):
+                    self._data["defaults"] = {}
+                self._data["defaults"][key] = value
+        self._loaded_globals = fields
+        self._global_change()
 
     def _on_add_var(self) -> None:
         row = self.vars_table.rowCount()
@@ -2128,30 +2454,39 @@ class WorkflowEditorDialog(QDialog):
         row = self.vars_table.currentRow()
         if row >= 0:
             self.vars_table.removeRow(row)
+            self._apply_vars_table()
 
     def _apply_vars_table(self) -> None:
+        if self._loading_global:
+            return
         new_vars: dict[str, Any] = {}
         for row in range(self.vars_table.rowCount()):
             k_item = self.vars_table.item(row, 0)
             v_item = self.vars_table.item(row, 1)
             key = k_item.text().strip() if k_item else ""
             raw = v_item.text().strip() if v_item else ""
-            if not key:
-                continue
             try:
+                if not key or key in new_vars:
+                    raise ValueError("变量名为空或重复")
                 new_vars[key] = json.loads(raw) if raw else None
-            except Exception as exc:
-                QMessageBox.warning(self, "变量 JSON 无效", f"变量 '{key}' 解析失败: {exc}")
+            except ValueError as exc:
+                self._global_errors["vars"] = f"vars 第 {row + 1} 行 · {exc}"
+                self._global_change()
                 return
-        self._push_undo()
-        self._data["vars"] = new_vars
-        self._dirty = True
-        self._refresh_all(auto_layout=False)
+        self._global_errors.pop("vars", None)
+        if self._data.get("vars") != new_vars:
+            self._push_undo()
+            self._data["vars"] = new_vars
+            self._refresh_step_pickers()
+        self._global_change()
 
     def _on_watchdog_selected(self, row: int) -> None:
         wds = self._data.get("watchdogs") if isinstance(self._data.get("watchdogs"), list) else []
         if 0 <= row < len(wds):
-            self.wd_json_edit.setPlainText(json.dumps(wds[row], ensure_ascii=False, indent=2))
+            raw = self._wd_drafts.get(row, json.dumps(wds[row], ensure_ascii=False, indent=2))
+            self.wd_json_edit.blockSignals(True)
+            self.wd_json_edit.setPlainText(raw)
+            self.wd_json_edit.blockSignals(False)
 
     def _on_add_watchdog(self) -> None:
         self._push_undo()
@@ -2170,6 +2505,8 @@ class WorkflowEditorDialog(QDialog):
         self._refresh_all(auto_layout=False)
 
     def _on_save_watchdog(self) -> None:
+        if self._loading_global:
+            return
         row = self.wd_list.currentRow()
         wds = self._data.get("watchdogs") if isinstance(self._data.get("watchdogs"), list) else []
         if not (0 <= row < len(wds)):
@@ -2178,13 +2515,19 @@ class WorkflowEditorDialog(QDialog):
             parsed = json.loads(self.wd_json_edit.toPlainText())
             if not isinstance(parsed, dict):
                 raise ValueError("Watchdog 必须是 JSON 对象")
-        except Exception as exc:
-            QMessageBox.warning(self, "Watchdog JSON 无效", str(exc))
+        except ValueError as exc:
+            self._wd_drafts[row] = self.wd_json_edit.toPlainText()
+            self._global_errors[f"wd{row}"] = f"watchdogs[{row}] · {exc}"
+            self._global_change()
             return
-        self._push_undo()
-        wds[row] = parsed
-        self._dirty = True
-        self._refresh_all(auto_layout=False)
+        self._wd_drafts.pop(row, None)
+        self._global_errors.pop(f"wd{row}", None)
+        if wds[row] != parsed:
+            self._push_undo()
+            wds[row] = parsed
+            self.wd_list.item(row).setText(
+                f"[P{parsed.get('priority', 0)}] {parsed.get('name', 'watchdog')} ({parsed.get('action', 'click')})")
+        self._global_change()
 
     def _on_del_watchdog(self) -> None:
         row = self.wd_list.currentRow()
@@ -2192,6 +2535,13 @@ class WorkflowEditorDialog(QDialog):
         if 0 <= row < len(wds):
             self._push_undo()
             wds.pop(row)
+            for index in sorted(self._wd_drafts):
+                if index >= row:
+                    raw = self._wd_drafts.pop(index)
+                    error = self._global_errors.pop(f"wd{index}")
+                    if index > row:
+                        self._wd_drafts[index - 1] = raw
+                        self._global_errors[f"wd{index - 1}"] = error.replace(f"[{index}]", f"[{index - 1}]")
             self._dirty = True
             self._refresh_all(auto_layout=False)
 
@@ -2200,17 +2550,26 @@ class WorkflowEditorDialog(QDialog):
     # -------------------------------------------------------------------------
 
     def _sync_source_view(self) -> None:
-        self.source_edit.setPlainText(json.dumps(self._data, ensure_ascii=False, indent=2) + "\n")
+        if self.source_edit.document().isModified():
+            return
+        self.source_edit.blockSignals(True)
+        try:
+            self.source_edit.setPlainText(json.dumps(self._data, ensure_ascii=False, indent=2) + "\n")
+            self.source_edit.document().setModified(False)
+        finally:
+            self.source_edit.blockSignals(False)
 
-    def _apply_source_json(self) -> None:
+    def _apply_source_json(self) -> bool:
         try:
             parsed = json.loads(self.source_edit.toPlainText())
             if not isinstance(parsed, dict) or not isinstance(parsed.get("steps"), dict):
                 raise ValueError("必须包含 steps 对象")
         except Exception as exc:
             QMessageBox.warning(self, "JSON 解析失败", str(exc))
-            return
+            return False
         self._push_undo()
+        self.source_edit.document().setModified(False)
         self._data = parsed
         self._dirty = True
         self._refresh_all(auto_layout=True)
+        return True

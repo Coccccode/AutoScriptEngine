@@ -30,7 +30,7 @@ bool isEnvNonEmpty(const char* name)
 
 std::unique_ptr<IController> ControllerFactory::create(const InstanceConfig& config)
 {
-	if (config.controlMode == ControlMode::Adb || config.captureBackend == "adb")
+	if (config.controlMode == ControlMode::Adb)
 	{
 		return std::make_unique<AdbController>(
 			config.adbPath,
@@ -63,12 +63,7 @@ std::unique_ptr<IController> ControllerFactory::create(const InstanceConfig& con
 		{
 			return std::make_unique<WaylandController>(config);
 		}
-		Logger::warn("factory", "X11 backend not compiled and WAYLAND_DISPLAY unset; falling back to ADB.");
-		return std::make_unique<AdbController>(
-			config.adbPath,
-			config.deviceSerial,
-			config.adbPersistentShell,
-			config.humanizeInput);
+		throw std::runtime_error("No window capture backend available");
 #endif
 	}
 
@@ -77,22 +72,13 @@ std::unique_ptr<IController> ControllerFactory::create(const InstanceConfig& con
 #ifdef ASE_HAS_X11
 		return std::make_unique<X11WindowController>(config);
 #else
-		Logger::warn("factory", "X11 backend not compiled on this platform; falling back to ADB.");
+		throw std::runtime_error("X11 backend not compiled");
 #endif
 	}
 
-	return std::make_unique<AdbController>(
-		config.adbPath,
-		config.deviceSerial,
-		config.adbPersistentShell,
-		config.humanizeInput);
+	throw std::runtime_error("Unsupported window backend: " + config.captureBackend);
 #else
-	Logger::warn("factory", "Window backend not compiled on this platform; falling back to ADB.");
-	return std::make_unique<AdbController>(
-		config.adbPath,
-		config.deviceSerial,
-		config.adbPersistentShell,
-		config.humanizeInput);
+	throw std::runtime_error("Window backend not compiled");
 #endif
 }
 
