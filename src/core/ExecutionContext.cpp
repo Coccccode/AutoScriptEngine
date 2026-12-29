@@ -12,6 +12,7 @@
 
 #include "ase/EventBus.hpp"
 #include "ase/Logger.hpp"
+#include "ase/Random.hpp"
 #include "ase/TaskControl.hpp"
 #include "ase/TaskEngine.hpp"
 
@@ -65,10 +66,36 @@ IController& ExecutionContext::controller()
 	return m_controller;
 }
 
+void ExecutionContext::clickTarget(const MatchResult& target, const nlohmann::json& step,
+	ClickKind kind, cv::Point offset)
+{
+	const bool precise = step.value("preciseClick", false);
+	cv::Point p = target.center;
+	cv::Rect area = target.bounds;
+	if (target.targetKind == TargetKind::DirectPoint) area = {};
+	if (target.targetKind == TargetKind::RandomBox && !precise)
+	{
+		p.x = Random::rangeInt(area.x, area.x + area.width - 1);
+		p.y = Random::rangeInt(area.y, area.y + area.height - 1);
+	}
+	if (offset != cv::Point{})
+	{
+		const auto size = screenSize();
+		if (size.empty()) throw std::runtime_error("Cannot determine target size");
+		p.x = static_cast<int>(std::clamp<long long>(static_cast<long long>(p.x) + offset.x, 0, size.width - 1));
+		p.y = static_cast<int>(std::clamp<long long>(static_cast<long long>(p.y) + offset.y, 0, size.height - 1));
+	}
+	// A box already chose its point. An explicit offset may point outside the recognized widget.
+	if (precise || target.targetKind == TargetKind::RandomBox || target.targetKind == TargetKind::Exact || offset != cv::Point{})
+		area = cv::Rect(p, cv::Size(1, 1));
+	controller().clickAt(p, area, kind, kind == ClickKind::Long ? step.value("durationMs", 1000) : 0);
+}
+
 std::vector<OcrResult> ExecutionContext::recognizeText(const cv::Mat& image, const std::string& config)
 {
 	using Clock = std::chrono::steady_clock;
 	if (!m_ocr || image.empty()) return {};
+	if (!m_ocr->cacheByPixels()) return m_ocr->recognize(image, config);
 	const auto now = Clock::now();
 	m_ocrCache.erase(std::remove_if(m_ocrCache.begin(), m_ocrCache.end(),
 		[now](const OcrEntry& entry) { return entry.expires <= now; }), m_ocrCache.end());
@@ -174,24 +201,26 @@ std::optional<MatchResult> ExecutionContext::resolveRecognizer(
 		}
 	}
 
-	if (match.has_value())
-	{
-		m_lastMatch = match;
-		m_state["_lastMatch"] = {
-			{ "x", match->center.x },
-			{ "y", match->center.y },
-			{ "score", match->score },
-			{ "label", match->label },
-			{ "bounds", {
-				{ "x", match->bounds.x },
-				{ "y", match->bounds.y },
-				{ "w", match->bounds.width },
-				{ "h", match->bounds.height }
-			} }
-		};
-	}
-
+	if (match) bindMatch(*match, TaskControl::pauseEpoch(m_instanceKey));
 	return match;
+}
+
+void ExecutionContext::bindMatch(const MatchResult& match, std::uint64_t epoch)
+{
+	m_matchEpoch = epoch;
+	m_lastMatch = match;
+	m_state["_lastMatch"] = {
+		{ "x", match.center.x },
+		{ "y", match.center.y },
+		{ "score", match.score },
+		{ "label", match.label },
+		{ "bounds", {
+			{ "x", match.bounds.x },
+			{ "y", match.bounds.y },
+			{ "w", match.bounds.width },
+			{ "h", match.bounds.height }
+		} }
+	};
 }
 
 std::optional<MatchResult> ExecutionContext::waitResolveRecognizer(

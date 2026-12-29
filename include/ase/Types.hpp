@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ase/Humanization.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -26,12 +27,15 @@ enum class LogLevel
 	Error = 3
 };
 
+enum class TargetKind { Recognized, DirectPoint, RandomBox, Exact };
+
 struct MatchResult
 {
 	cv::Point center{ 0, 0 };
 	cv::Rect bounds{ 0, 0, 0, 0 };
 	double score = 0.0;
 	std::string label;
+	TargetKind targetKind = TargetKind::Recognized;
 };
 
 struct OcrResult
@@ -48,7 +52,7 @@ struct OcrResult
 
 struct StepEvent
 {
-	std::string type; // step_paused | step_started | step_retry | step_matched | step_failed | watchdog_triggered | task_started | task_finished
+	std::string type; // step_*, task_*, transition_*, exception_matched, watchdog_triggered
 	std::string instanceKey;
 	std::string taskName;
 	std::string stepId;
@@ -81,6 +85,7 @@ struct InstanceConfig
 	bool adbPersistentShell = true;
 
 	// OCR settings
+	std::string ocrBackend = "auto"; // auto | native | tcp
 	std::string ocrHost = "127.0.0.1";
 	int ocrPort = 8888;
 	int ocrTimeoutMs = 10000;
@@ -94,6 +99,7 @@ struct InstanceConfig
 	bool debugSaveScreenshots = false;
 	bool saveFailureSnapshots = true;
 	bool humanizeInput = true;
+	Humanization humanization;
 	std::string artifactsDir = "artifacts";
 
 	// UI metadata

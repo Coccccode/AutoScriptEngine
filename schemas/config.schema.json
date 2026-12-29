@@ -125,8 +125,9 @@
     },
     "ocr": {
       "type": "object",
-      "description": "PaddleOCR HTTP service settings.",
+      "description": "Native CPU OCR or external TCP service settings.",
       "properties": {
+        "backend": {"type": "string", "enum": ["auto", "native", "tcp"], "default": "auto"},
         "host": {
           "type": "string",
           "default": "127.0.0.1",
@@ -190,6 +191,21 @@
       "type": "boolean",
       "default": true,
       "description": "Add subtle human-like coordinate jitter, curve interpolation, and timing variation to clicks/swipes."
+    },
+    "humanization": {
+      "type": "object",
+      "description": "Per-instance gesture settings. Timing ranges are [minimum, maximum] in milliseconds.",
+      "properties": {
+        "trajectory": {"type": "string", "enum": ["onnx", "mousecrack", "bezier"], "default": "onnx"},
+        "moveBeforeClick": {"type": "boolean", "default": false},
+        "maxOffsetPx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 4},
+        "pauseMs": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0, "maximum": 3000}, "default": [50, 140]},
+        "doubleGapMs": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 20, "maximum": 300}, "default": [80, 180]},
+        "holdMs": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 10, "maximum": 150}, "default": [30, 80]},
+        "typingMs": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0, "maximum": 300}, "default": [12, 35]},
+        "durationPercent": {"type": "integer", "minimum": 0, "maximum": 40, "default": 10},
+        "curvePercent": {"type": "integer", "minimum": 0, "maximum": 20, "default": 8}
+      }
     },
     "artifactsDir": {
       "type": "string",

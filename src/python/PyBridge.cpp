@@ -15,6 +15,8 @@
 #include <opencv2/imgproc.hpp>
 
 #include "ase/ActionRegistry.hpp"
+#include "Replay.hpp"
+#include "../engine/PageNavigator.hpp"
 #include "ase/BuiltinActions.hpp"
 #include "ase/CachedController.hpp"
 #include "ase/CaptureService.hpp"
@@ -23,6 +25,7 @@
 #include "ase/ExecutionContext.hpp"
 #include "ase/FrameCache.hpp"
 #include "ase/Logger.hpp"
+#include "ase/NativeOcr.hpp"
 #include "ase/PaddleOcrClient.hpp"
 #include "ase/TaskControl.hpp"
 #include "ase/TaskEngine.hpp"
@@ -233,8 +236,7 @@ std::shared_ptr<SharedDevice> getOrCreateDevice(const std::string& configPath)
 	auto next = std::make_shared<SharedDevice>();
 	next->rawConfig = raw;
 	next->config = ase::InstanceConfig::fromJson(nlohmann::json::parse(raw));
-	next->controller = std::make_shared<ase::CachedController>(
-		ase::ControllerFactory::create(next->config), key);
+	next->controller = ase::ControllerFactory::create(next->config, key);
 	if (slot)
 	{
 		next->preview = slot->preview;
@@ -286,6 +288,14 @@ public:
 	explicit PyExecutionContext(ase::ExecutionContext* ctx)
 		: m_ctx(ctx)
 	{
+	}
+
+	bool navigate(const std::string& page, int maxHops, int timeout)
+	{
+		if (maxHops < 1 || maxHops > 1000 || timeout < 0) throw std::invalid_argument("Invalid navigation limits");
+		py::gil_scoped_release release;
+		return ase::navigateToPage(*m_ctx, {{"params", {{"page", page}, {"maxHops", maxHops}}},
+			{"timeoutMs", timeout}}).ok;
 	}
 
 	std::pair<int, int> screenSize()
@@ -702,8 +712,9 @@ bool runTask(
 	py::object logCallback,
 	bool resetStop,
 	const std::vector<std::string>& breakpoints,
-	bool pauseOnEntry)
+	bool pauseOnEntry, py::object taskData)
 {
+	const auto data = pyToJson(taskData);
 	Operation operation;
 	const std::string key = normalizeKey(configPath);
 	auto dev = getOrCreateDevice(key);
@@ -757,6 +768,7 @@ bool runTask(
 	}
 
 	ase::OcrClientOptions ocrOpts;
+	ocrOpts.backend = dev->config.ocrBackend;
 	ocrOpts.host = dev->config.ocrHost;
 	ocrOpts.socketTimeoutMs = dev->config.ocrTimeoutMs;
 	ocrOpts.port = dev->config.ocrPort;
@@ -767,7 +779,8 @@ bool runTask(
 
 	ase::TaskEngine engine(dev->controller, dev->config, key, ocr);
 	py::gil_scoped_release release;
-	return engine.runTaskFile(taskFile, entryOverride);
+	return data.is_null() ? engine.runTaskFile(std::filesystem::u8path(taskFile), entryOverride)
+		: engine.runTaskJson(data, entryOverride);
 }
 
 py::dict testStep(
@@ -783,6 +796,7 @@ py::dict testStep(
 	auto dev = getOrCreateDevice(key);
 
 	ase::OcrClientOptions ocrOpts;
+	ocrOpts.backend = dev->config.ocrBackend;
 	ocrOpts.host = dev->config.ocrHost;
 	ocrOpts.socketTimeoutMs = dev->config.ocrTimeoutMs;
 	ocrOpts.port = dev->config.ocrPort;
@@ -893,6 +907,7 @@ PYBIND11_MODULE(autoscript_engine, m)
 	}));
 
 	py::class_<PyExecutionContext>(m, "ExecutionContext")
+		.def("goto", &PyExecutionContext::navigate, py::arg("page"), py::arg("max_hops") = 12, py::arg("timeout_ms") = 10000)
 		.def("screen_size", &PyExecutionContext::screenSize)
 		.def("click", &PyExecutionContext::click, py::arg("x"), py::arg("y"))
 		.def("double_click", &PyExecutionContext::doubleClick, py::arg("x"), py::arg("y"))
@@ -937,6 +952,52 @@ PYBIND11_MODULE(autoscript_engine, m)
 	m.def("register_action", &registerPythonAction, py::arg("name"), py::arg("handler"));
 	m.def("register_recognizer", &registerPythonRecognizer, py::arg("name"), py::arg("handler"));
 	m.def("list_actions", []() { return ase::ActionRegistry::global().listActions(); });
+	m.def("plan_trajectory", [](std::pair<int, int> start, std::pair<int, int> end,
+		std::pair<int, int> screen, int steps, py::dict settings) {
+		if (screen.first < 1 || screen.second < 1 || screen.first > 65536 || screen.second > 65536 ||
+			steps < 4 || steps > 240) throw std::invalid_argument("Invalid trajectory dimensions or steps");
+		const auto profile = ase::Humanization::fromJson(pyToJson(settings));
+		const cv::Size size(screen.first, screen.second);
+		ase::MotionPlan plan;
+		nlohmann::json path = nlohmann::json::array();
+		{
+			py::gil_scoped_release release;
+			plan = ase::planSwipe({start.first, start.second}, {end.first, end.second}, size, steps, &profile);
+			for (const auto& p : plan.path) path.push_back({p.x, p.y});
+		}
+		return jsonToPy({{"path", path}, {"trajectory", plan.trajectory},
+			{"timeFractions", plan.timeFractions}, {"predictedMs", plan.predictedMs}});
+	}, py::arg("start"), py::arg("end"), py::arg("screen"), py::arg("steps"), py::arg("settings"));
+	m.def("preview_humanization", [](py::dict settings, bool enabled) {
+		const auto profile = ase::Humanization::fromJson(pyToJson(settings));
+		nlohmann::json clicks = nlohmann::json::array(), path = nlohmann::json::array();
+		for (int i = 0; i < 64; ++i)
+		{
+			const cv::Point center(36, 18);
+			const auto p = enabled ? profile.landing(center, {0, 0, 72, 36}, {72, 36}) : center;
+			clicks.push_back({p.x, p.y});
+		}
+		const auto plan = ase::planSwipe({6, 42}, {246, 42}, {252, 84}, 30, enabled ? &profile : nullptr);
+		for (const auto& p : plan.path) path.push_back({p.x, p.y});
+		return jsonToPy({{"clicks", clicks}, {"path", path}, {"trajectory", plan.trajectory},
+			{"timeFractions", plan.timeFractions}, {"predictedMs", plan.predictedMs}});
+	}, py::arg("settings"), py::arg("enabled") = true);
+	m.def("native_ocr_available", &ase::nativeOcrAvailable);
+	m.def("ocr_image", [](py::bytes encoded) {
+		Operation operation;
+		std::string bytes = encoded;
+		nlohmann::json words = nlohmann::json::array();
+		{
+			py::gil_scoped_release release;
+			if (bytes.empty()) throw std::invalid_argument("Empty OCR image");
+			cv::Mat buffer(1, static_cast<int>(bytes.size()), CV_8U, bytes.data());
+			const auto image = cv::imdecode(buffer, cv::IMREAD_COLOR);
+			for (const auto& word : ase::nativeOcrEngine()->recognize(image, ""))
+				words.push_back({{"text", word.text}, {"score", word.score}, {"bounds",
+					{word.bounds.x, word.bounds.y, word.bounds.width, word.bounds.height}}});
+		}
+		return jsonToPy(words);
+	}, py::arg("encoded"));
 	m.def("list_recognizers", []() { return ase::ActionRegistry::global().listRecognizers(); });
 
 	m.def("set_event_callback", &setEventCallback, py::arg("config_path"), py::arg("callback"));
@@ -949,7 +1010,19 @@ PYBIND11_MODULE(autoscript_engine, m)
 		py::arg("log_callback") = py::none(),
 		py::arg("reset_stop") = true,
 		py::arg("breakpoints") = std::vector<std::string>{},
-		py::arg("pause_on_entry") = false);
+		py::arg("pause_on_entry") = false,
+		py::arg("task_data") = py::none());
+	m.def("replay_task", [](py::dict task, py::list frames, const std::string& entry, int timeout) {
+		Operation operation;
+		const auto data = pyToJson(task);
+		const auto recording = pyToJson(frames);
+		nlohmann::json result;
+		{
+			py::gil_scoped_release release;
+			result = ase::replayTask(data, recording, entry, timeout);
+		}
+		return jsonToPy(result);
+	}, py::arg("task"), py::arg("frames"), py::arg("entry") = "", py::arg("timeout_ms") = 30000);
 	m.def("step_task", [](const std::string& path) {
 		return ase::TaskControl::stepOnce(normalizeKey(path));
 	}, py::arg("config_path") = "");

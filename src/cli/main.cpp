@@ -5,6 +5,8 @@
 #include <string>
 
 #include "ase/ActionRegistry.hpp"
+#include "ase/NativeOcr.hpp"
+#include <opencv2/imgproc.hpp>
 #include "ase/CachedController.hpp"
 #include "ase/ControllerFactory.hpp"
 #include "ase/PaddleOcrClient.hpp"
@@ -26,6 +28,8 @@ void printUsage(const char* argv0)
 		<< "Usage:\n"
 		<< "  " << argv0 << " --task <path/to/task.json> [--config <configs/config.json>] [--entry <step_id>]\n"
 		<< "  " << argv0 << " --list-windows [target_child_class]\n"
+		<< "  " << argv0 << " --trajectory-check\n"
+		<< "  " << argv0 << " --ocr-check\n"
 		<< "  " << argv0 << " --list-actions\n"
 		<< "  " << argv0 << " --backends\n";
 }
@@ -50,6 +54,31 @@ try
 		{
 			printUsage(argv[0]);
 			return 0;
+		}
+		if (arg == "--trajectory-check")
+		{
+			ase::Humanization profile;
+			for (const auto* mode : {"onnx", "mousecrack"})
+			{
+				profile.trajectory = mode;
+				const auto plan = ase::planSwipe({20, 40}, {300, 90}, {320, 120}, 30, &profile);
+				std::cout << "Trajectory: " << plan.trajectory << ", points: " << plan.path.size() << "\n";
+				if (plan.trajectory != mode || plan.path.size() != 31 || plan.path.front() != cv::Point(20, 40)
+					|| plan.path.back() != cv::Point(300, 90) || plan.timeFractions.size() != 31
+					|| plan.timeFractions.front() != 0 || plan.timeFractions.back() != 1) return 1;
+				if (plan.trajectory == "mousecrack" && !(plan.predictedMs > 0)) return 1;
+			}
+			return 0;
+		}
+		if (arg == "--ocr-check")
+		{
+			cv::Mat image(140, 520, CV_8UC3, cv::Scalar::all(255));
+			cv::putText(image, "HELLO 123", {20, 96}, cv::FONT_HERSHEY_SIMPLEX, 2.4,
+				cv::Scalar::all(0), 5, cv::LINE_AA);
+			std::string text;
+			for (const auto& word : ase::nativeOcrEngine()->recognize(image, "")) text += word.text;
+			std::cout << "Native OCR: " << text << "\n";
+			return text.find("HELLO") != std::string::npos && text.find("123") != std::string::npos ? 0 : 1;
 		}
 		if (arg == "--backends")
 		{
@@ -121,10 +150,10 @@ try
 	}
 
 	const ase::InstanceConfig cfg = ase::InstanceConfig::loadFromFile(configPath);
-	auto rawController = ase::ControllerFactory::create(cfg);
-	auto controller = std::make_shared<ase::CachedController>(std::move(rawController), configPath);
+	std::shared_ptr<ase::CachedController> controller = ase::ControllerFactory::create(cfg, configPath);
 
 	ase::OcrClientOptions ocrOpts;
+	ocrOpts.backend = cfg.ocrBackend;
 	ocrOpts.host = cfg.ocrHost;
 	ocrOpts.socketTimeoutMs = cfg.ocrTimeoutMs;
 	ocrOpts.port = cfg.ocrPort;

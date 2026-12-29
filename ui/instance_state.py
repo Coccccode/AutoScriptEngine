@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ui.backend import CONFIG_DIR, LEGACY_CONFIG_DIR, TaskBridge, load_json, save_json
+from ui.humanization import validate_humanization
 from ui.scheduler import DEFAULT_SCHEDULE_CONFIG, normalize_schedule
 
 
@@ -27,6 +28,7 @@ DEFAULT_CONFIG_TEMPLATE: dict[str, Any] = {
     "adbPersistentShell": True,
     "device": None,
     "ocr": {
+        "backend": "auto",
         "host": "127.0.0.1",
         "port": 8888,
         "timeoutMs": 10000,
@@ -86,6 +88,7 @@ class InstanceState:
         loaded = json.loads(text)
         if not isinstance(loaded, dict):
             raise ValueError("实例配置必须是 JSON 对象")
+        validate_humanization(loaded)
         legacy = "controlType" in loaded
         mode = loaded.pop("controlType", loaded.get("controlMode"))
         if legacy and type(mode) is int and mode in (0, 1):
@@ -98,6 +101,8 @@ class InstanceState:
         for key in ("ocr", "schedule"):
             if key in loaded and not isinstance(loaded[key], dict):
                 raise ValueError(f"{key} 必须是 JSON 对象")
+        if loaded.get("ocr", {}).get("backend", "auto") not in ("auto", "native", "tcp"):
+            raise ValueError("ocr.backend 必须为 auto、native 或 tcp")
         timeout = loaded.get("ocr", {}).get("timeoutMs", 10000)
         if type(timeout) is not int or not 100 <= timeout <= 120000:
             raise ValueError("ocr.timeoutMs 必须为 100 到 120000 之间的整数")

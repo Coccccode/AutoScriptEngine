@@ -10,6 +10,7 @@
   "adbPersistentShell": true,
   "device": null,
   "ocr": {
+    "backend": "native",
     "host": "127.0.0.1",
     "port": 8888,
     "executable": "",
@@ -22,6 +23,17 @@
   "debugSaveScreenshots": false,
   "saveFailureSnapshots": false,
   "humanizeInput": true,
+  "humanization": {
+    "trajectory": "onnx",
+    "moveBeforeClick": false,
+    "maxOffsetPx": 4,
+    "pauseMs": [50, 140],
+    "doubleGapMs": [80, 180],
+    "holdMs": [30, 80],
+    "typingMs": [12, 35],
+    "durationPercent": 10,
+    "curvePercent": 8
+  },
   "artifactsDir": "artifacts",
   "taskFile": "self_check.json",
   "runTaskName": "",

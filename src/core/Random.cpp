@@ -48,6 +48,12 @@ double Random::rangeDouble(double minVal, double maxVal)
 	return dist(threadRng());
 }
 
+double Random::standardNormal()
+{
+	thread_local std::normal_distribution<double> normal;
+	return normal(threadRng());
+}
+
 int Random::gaussianOffset(double stddev, int maxAbs)
 {
 	if (maxAbs <= 0 || stddev <= 0.0)
@@ -59,7 +65,7 @@ int Random::gaussianOffset(double stddev, int maxAbs)
 	return std::clamp(val, -maxAbs, maxAbs);
 }
 
-std::vector<cv::Point> Random::humanizedSwipePath(int x1, int y1, int x2, int y2, int steps)
+std::vector<cv::Point> Random::humanizedSwipePath(int x1, int y1, int x2, int y2, int steps, int curvePercent)
 {
 	steps = std::max(4, steps);
 	const double dx = static_cast<double>(x2 - x1);
@@ -69,8 +75,9 @@ std::vector<cv::Point> Random::humanizedSwipePath(int x1, int y1, int x2, int y2
 	// Perpendicular unit vector for gentle human curve arc
 	const double nx = dist > 1.0 ? (-dy / dist) : 0.0;
 	const double ny = dist > 1.0 ? (dx / dist) : 0.0;
-	const double arc1 = rangeDouble(-0.08, 0.08) * dist;
-	const double arc2 = rangeDouble(-0.08, 0.08) * dist;
+	const double bend = curvePercent / 100.0;
+	const double arc1 = rangeDouble(-bend, bend) * dist;
+	const double arc2 = rangeDouble(-bend, bend) * dist;
 
 	const double cx1 = x1 + dx * 0.30 + nx * arc1;
 	const double cy1 = y1 + dy * 0.30 + ny * arc1;

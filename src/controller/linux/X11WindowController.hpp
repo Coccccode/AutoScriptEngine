@@ -29,6 +29,8 @@ public:
 	bool isConnected() const override;
 
 	cv::Mat captureScreen() override;
+	std::optional<cv::Point> pointerOrigin(std::optional<cv::Point> previous) override;
+	void movePointer(cv::Point p) override;
 	void click(int x, int y) override;
 	void doubleClick(int x, int y) override;
 	void longClick(int x, int y, int durationMs = 1000) override;

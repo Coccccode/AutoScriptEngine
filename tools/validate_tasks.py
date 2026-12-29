@@ -20,6 +20,7 @@ from typing import Any
 BUILTIN_ACTIONS: frozenset[str] = frozenset(
     {
         "noop",
+        "goto",
         "click",
         "doubleClick",
         "longClick",
@@ -65,6 +66,7 @@ VALID_MATCH_METHODS: frozenset[str] = frozenset(
 
 STEP_TRANSITION_FIELDS: tuple[str, ...] = (
     "next",
+    "exceptions",
     "onFailure",
     "onTimeout",
     "onTrue",
@@ -436,6 +438,28 @@ def _validate_retries(obj, errors, loc):
         errors.append(f"{loc}.retryBackoff: expected a finite number >= 1")
 
 
+def merge_project(data: dict[str, Any], task_path: Path | str) -> dict[str, Any]:
+    """Resolve shared fields without changing the editable task or its project."""
+    if "project" not in data:
+        return data
+    name = data["project"]
+    if not isinstance(name, str) or not name or Path(name).anchor:
+        raise ValueError("expected a relative project file path")
+    project = json.loads((Path(task_path).parent / name).read_text(encoding="utf-8"))
+    if not isinstance(project, dict):
+        raise ValueError("expected a project object")
+    result = dict(data)
+    del result["project"]
+    for key, shared in project.items():
+        if key == "$schema":
+            continue
+        local = data.get(key, {})
+        if key not in ("vars", "pages", "defaults") or not isinstance(shared, dict) or not isinstance(local, dict):
+            raise ValueError(f"invalid project field: {key}")
+        result[key] = {**shared, **local}
+    return result
+
+
 def validate_task_data(
     data: Any,
     *,
@@ -458,6 +482,12 @@ def validate_task_data(
             "errors": [f"{source_name}: root JSON value must be an object"],
             "warnings": [],
         }
+
+    if "project" in data:
+        try:
+            data = merge_project(data, source_name)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "errors": [f"project: {exc}"], "warnings": []}
 
     # 1. schemaVersion
     schema_version = data.get("schemaVersion")
@@ -523,6 +553,65 @@ def validate_task_data(
     elif steps:
         _validate_step_refs(data["entry"], steps, errors, "entry", allow_empty=False)
 
+    pages = _resolve_vars(data.get("pages", {}), vars_map, errors, "pages")
+    if not isinstance(pages, dict):
+        errors.append("pages: expected a page map")
+        pages = {}
+    for page_id, page in pages.items():
+        loc = f"pages.{page_id}"
+        if not page_id or not isinstance(page, dict):
+            errors.append(f"{loc}: invalid page")
+            continue
+        identity = page.get("when")
+        _validate_recognizer(identity, root_dir, errors, warnings, seen_warnings, f"{loc}.when")
+        if isinstance(identity, dict) and identity.get("type") == "direct":
+            errors.append(f"{loc}.when: direct cannot identify a page")
+        links = page.get("links", [])
+        if not isinstance(links, list):
+            errors.append(f"{loc}.links: expected an array")
+            continue
+        for index, link in enumerate(links):
+            path = f"{loc}.links[{index}]"
+            if not isinstance(link, dict):
+                errors.append(f"{path}: expected a page link")
+                continue
+            to = link.get("to")
+            if not isinstance(to, str) or to not in pages or to == page_id:
+                errors.append(f"{path}.to: invalid destination {to!r}")
+            target = link.get("target")
+            _validate_recognizer(target, root_dir, errors, warnings, seen_warnings, f"{path}.target")
+            if isinstance(target, dict) and target.get("invert"):
+                errors.append(f"{path}.target: an inverted match cannot be clicked")
+
+    def validate_group(loc, targets, exceptions=None):
+        def ids(value):
+            if isinstance(value, str):
+                return [value]
+            return [s for s in value if isinstance(s, str)] if isinstance(value, list) else []
+
+        group = ids(exceptions) + ids(targets)
+        candidates = [steps.get(s) for s in group]
+        if not exceptions and not any(isinstance(s, dict) and "when" in s for s in candidates):
+            return
+        if len(set(group)) != len(group):
+            errors.append(f"{loc}: duplicate guarded target")
+        for sid, candidate in zip(group, candidates):
+            if isinstance(candidate, dict) and "when" not in candidate:
+                errors.append(f"{loc}: guarded target '{sid}' requires 'when'")
+        if candidates and all(isinstance(s, dict) and s.get("enabled") is False for s in candidates):
+            errors.append(f"{loc}: all guarded targets are disabled")
+
+    validate_group("entry", data.get("entry"))
+
+    exception_targets = set()
+    for step in steps.values():
+        if isinstance(step, dict) and "exceptions" in step:
+            targets = _resolve_vars(step["exceptions"], vars_map, [], "exceptions")
+            if isinstance(targets, str):
+                exception_targets.add(targets)
+            elif isinstance(targets, list):
+                exception_targets.update(t for t in targets if isinstance(t, str))
+
     # 6. Validate each step
     for step_id, raw_step in steps.items():
         loc = f"steps.{step_id}"
@@ -538,6 +627,45 @@ def validate_task_data(
                 f"{loc}.action: invalid action '{action}' "
                 "(expected built-in action or namespaced plugin action 'ns.name')"
             )
+
+        if "recovery" in step:
+            policy = step["recovery"]
+            if step_id not in exception_targets or "when" not in step:
+                errors.append(f"{loc}.recovery: expected a guarded target of exceptions")
+            if not isinstance(policy, dict):
+                errors.append(f"{loc}.recovery: expected an object")
+            else:
+                mode = policy.get("mode")
+                if mode not in ("resume", "retry", "skip", "renavigate", "stop"):
+                    errors.append(f"{loc}.recovery.mode: invalid recovery mode")
+                page = policy.get("page")
+                if mode == "renavigate" and (not isinstance(page, str) or page not in pages):
+                    errors.append(f"{loc}.recovery.page: unknown page {page!r}")
+                for key, lo, hi in (("maxAttempts", 1, 1000), ("delayMs", 0, 600000)):
+                    value = policy.get(key, lo)
+                    if not _is_int(value) or not lo <= value <= hi:
+                        errors.append(f"{loc}.recovery.{key}: expected integer in [{lo}, {hi}]")
+
+        if action == "goto":
+            params = step.get("params")
+            destination = params.get("page") if isinstance(params, dict) else None
+            if not isinstance(destination, str) or destination not in pages:
+                errors.append(f"{loc}.params.page: unknown page {destination!r}")
+            if isinstance(params, dict):
+                limit = params.get("maxHops", 12)
+                if not _is_int(limit) or not 1 <= limit <= 1000:
+                    errors.append(f"{loc}.params.maxHops: expected integer in [1, 1000]")
+
+        if "when" in step:
+            condition = step["when"]
+            _validate_recognizer(condition, root_dir, errors, warnings, seen_warnings, f"{loc}.when")
+            clicks = action in ("click", "doubleClick", "longClick") or (action == "ocr" and step.get("click"))
+            if clicks and isinstance(condition, dict) and condition.get("invert") and step.get("recognizer", condition) == condition:
+                errors.append(f"{loc}.when: inverted match has no click target")
+        validate_group(f"{loc}.next / exceptions", step.get("next"), step.get("exceptions"))
+        for field in ("onTimeout", "onFailure", "onTrue", "onFalse", "body"):
+            if field in step:
+                validate_group(f"{loc}.{field}", step[field])
 
         if "recognizer" in step and step["recognizer"] is not None:
             _validate_recognizer(
@@ -562,6 +690,9 @@ def validate_task_data(
         if "repeat" in step:
             if not _is_int(step["repeat"]) or step["repeat"] < 1:
                 errors.append(f"{loc}.repeat: must be an integer >= 1")
+
+        if "preciseClick" in step and not isinstance(step["preciseClick"], bool):
+            errors.append(f"{loc}.preciseClick: must be a boolean")
 
         if "repeatIntervalMs" in step:
             if not _is_int(step["repeatIntervalMs"]) or step["repeatIntervalMs"] < 0:
@@ -593,6 +724,8 @@ def validate_task_data(
                     continue
                 wd = _resolve_vars(raw_wd, vars_map, errors, wd_loc)
 
+                if "preciseClick" in wd and not isinstance(wd["preciseClick"], bool):
+                    errors.append(f"{wd_loc}.preciseClick: must be a boolean")
                 if "recognizer" not in wd or wd["recognizer"] is None:
                     errors.append(f"{wd_loc}: missing required 'recognizer'")
                 else:
@@ -611,14 +744,17 @@ def validate_task_data(
                 if "enabled" in wd and not isinstance(wd["enabled"], bool):
                     errors.append(f"{wd_loc}.enabled: must be a boolean")
 
-                for int_field in ("beforeDelayMs", "afterDelayMs", "cooldownMs", "maxTriggers"):
+                for int_field in ("beforeDelayMs", "afterDelayMs", "cooldownMs", "maxTriggers", "pollMs"):
                     if int_field in wd and (not _is_int(wd[int_field]) or wd[int_field] < 0):
                         errors.append(f"{wd_loc}.{int_field}: must be a non-negative integer")
 
                 if "offset" in wd and wd["offset"] is not None:
                     _validate_offset(wd["offset"], errors, f"{wd_loc}.offset")
 
+                if "onlySteps" in wd:
+                    _validate_step_refs(wd["onlySteps"], steps, errors, f"{wd_loc}.onlySteps")
                 if "next" in wd and steps:
+                    validate_group(f"{wd_loc}.next", wd["next"])
                     _validate_step_refs(wd["next"], steps, errors, f"{wd_loc}.next")
 
                 if "params" in wd and wd["params"] is not None:

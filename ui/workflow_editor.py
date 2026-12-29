@@ -85,6 +85,7 @@ from ui.theme import set_badge_style, set_button_style
 
 BUILTIN_ACTIONS = [
     "noop",
+    "goto",
     "click",
     "doubleClick",
     "longClick",
@@ -125,10 +126,11 @@ TEMPLATE_METHODS = [
     "sqdiff",
 ]
 
-TRANSITION_KEYS = ("next", "onFailure", "onTimeout", "onTrue", "onFalse", "body", "nextOnHighestPriority")
+TRANSITION_KEYS = ("next", "exceptions", "onFailure", "onTimeout", "onTrue", "onFalse", "body", "nextOnHighestPriority")
 
 EDGE_STYLES: dict[str, tuple[str, Qt.PenStyle, str]] = {
     "next": ("#0A84FF", Qt.SolidLine, "next"),
+    "exceptions": ("#FF9F0A", Qt.DashDotLine, "exception"),
     "onFailure": ("#FF453A", Qt.DashLine, "fail"),
     "onTimeout": ("#FF9F0A", Qt.DashLine, "timeout"),
     "onTrue": ("#30D158", Qt.SolidLine, "true"),
@@ -320,6 +322,7 @@ class StepNodeItem(QGraphicsItem):
     WIDTH = 236
     HEIGHT = 92
     PORT_RADIUS = 6.5
+    show_failure_port = True
 
     def __init__(
         self,
@@ -385,7 +388,7 @@ class StepNodeItem(QGraphicsItem):
         return self.collapse_pill_rect().contains(self.mapFromScene(scene_pos))
 
     def _recognizer_summary(self) -> str:
-        rec = self.step_data.get("recognizer")
+        rec = self.step_data.get("recognizer", self.step_data.get("when"))
         if isinstance(rec, str):
             return f"rec: {rec}"
         if not isinstance(rec, dict) or not rec:
@@ -510,7 +513,8 @@ class StepNodeItem(QGraphicsItem):
         # Output 'onFailure' port (right center, Apple Coral)
         painter.setBrush(QColor("#FF453A"))
         painter.setPen(QPen(QColor("#18181A"), 1.8))
-        painter.drawEllipse(self.fail_port_center(), self.PORT_RADIUS - 1.5, self.PORT_RADIUS - 1.5)
+        if self.show_failure_port:
+            painter.drawEllipse(self.fail_port_center(), self.PORT_RADIUS - 1.5, self.PORT_RADIUS - 1.5)
 
         if self.breakpoint:
             painter.drawEllipse(QPointF(3, 16), 6, 6)
@@ -710,6 +714,7 @@ class WorkflowEditorDialog(QDialog):
         self._drafts: dict[str, dict[str, str]] = {}
         self._build_ui()
         self._setup_shortcuts()
+        self.when_edit.textChanged.connect(self._apply_step_form)
         self.step_params_edit.textChanged.connect(self._apply_step_form)
         self.rec_extra_json.textChanged.connect(self._apply_step_form)
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -932,6 +937,15 @@ class WorkflowEditorDialog(QDialog):
         gl = QVBoxLayout(graph_box)
         gl.setContentsMargins(0, 0, 0, 0)
         gl.setSpacing(6)
+        page_bar = QHBoxLayout()
+        pages = QPushButton("页面导航图")
+        pages.clicked.connect(self._edit_pages)
+        replay = QPushButton("离线回放")
+        replay.clicked.connect(self._replay)
+        page_bar.addWidget(pages)
+        page_bar.addWidget(replay)
+        page_bar.addStretch()
+        gl.addLayout(page_bar)
         self.scene = QGraphicsScene(self)
         self.graph_view = WorkflowGraphView(self.scene)
         self._graph_controls = (self.graph_view, btn_add, btn_dup, btn_del, btn_expand, btn_layout)
@@ -995,6 +1009,10 @@ class WorkflowEditorDialog(QDialog):
         bf.addRow("步骤 ID", id_row)
         bf.addRow("说明", self.step_desc_edit)
         bf.addRow("动作 (action)", self.step_action_combo)
+        self.goto_page = QComboBox()
+        self.goto_page.setPlaceholderText("选择目标页面")
+        self.goto_page.activated.connect(self._choose_goto)
+        bf.addRow("导航目标", self.goto_page)
         bf.addRow("", self.step_enabled_chk)
         layout.addWidget(basic_group)
 
@@ -1146,6 +1164,10 @@ class WorkflowEditorDialog(QDialog):
             sp.valueChanged.connect(self._apply_step_form)
         row_t3.addWidget(QLabel("点击偏移 dx")); row_t3.addWidget(self.sp_off_x)
         row_t3.addWidget(QLabel("dy")); row_t3.addWidget(self.sp_off_y)
+        self.precise_click = QCheckBox("精确落点")
+        self.precise_click.setToolTip("本步点击和导航固定落点，区域取中心。保留时间设置。")
+        self.precise_click.toggled.connect(self._apply_step_form)
+        row_t3.addWidget(self.precise_click)
 
         tf.addRow(row_t1)
         tf.addRow(retry_row)
@@ -1156,9 +1178,15 @@ class WorkflowEditorDialog(QDialog):
         trans_group = QGroupBox("流程跳转 (亦可在左侧画布直接拖线连接)")
         trf = QFormLayout(trans_group)
 
+        self.when_edit = QPlainTextEdit()
+        self.when_edit.setMaximumHeight(82)
+        self.when_edit.setPlaceholderText('进入本步骤的条件，如 {"type":"ocr","text":"领取"} 或 $vars.ready')
+        self.when_edit.setToolTip("同组目标都要填写 when。局部异常优先。点击动作可直接使用命中位置。")
+        trf.addRow("进入条件 when", self.when_edit)
         self.trans_edits: dict[str, QLineEdit] = {}
         for key, label in (
             ("next", "成功 next"),
+            ("exceptions", "局部异常 exceptions"),
             ("onFailure", "失败 onFailure"),
             ("onTimeout", "超时 onTimeout"),
             ("onTrue", "分支真 onTrue"),
@@ -1180,6 +1208,28 @@ class WorkflowEditorDialog(QDialog):
             self.trans_edits[key] = edit
             setattr(self, f"_picker_{key}", picker)
         layout.addWidget(trans_group)
+        self.recovery_group = QGroupBox("作为局部异常时的恢复策略")
+        form = QFormLayout(self.recovery_group)
+        self.recovery_mode = QComboBox()
+        for mode, label in (("", "按普通步骤跳转"), ("resume", "继续等待结果"),
+                            ("retry", "重做来源动作（可能重复提交）"), ("skip", "跳至异常步骤的 next"),
+                            ("renavigate", "重新导航后等待结果"), ("stop", "停止并报告失败")):
+            self.recovery_mode.addItem(label, mode)
+        self.recovery_limit = QSpinBox()
+        self.recovery_limit.setRange(1, 1000)
+        self.recovery_delay = QSpinBox()
+        self.recovery_delay.setRange(0, 600000)
+        self.recovery_page = QComboBox()
+        self.recovery_page.setEditable(True)
+        form.addRow("处理完成后", self.recovery_mode)
+        form.addRow("最多恢复次数", self.recovery_limit)
+        form.addRow("恢复前等待 ms", self.recovery_delay)
+        form.addRow("返回页面", self.recovery_page)
+        self.recovery_mode.currentIndexChanged.connect(self._recovery_changed)
+        self.recovery_limit.valueChanged.connect(self._apply_step_form)
+        self.recovery_delay.valueChanged.connect(self._apply_step_form)
+        self.recovery_page.currentTextChanged.connect(self._apply_step_form)
+        layout.addWidget(self.recovery_group)
 
         params_group = QGroupBox("动作扩展参数 (params JSON)")
         pl = QVBoxLayout(params_group)
@@ -1372,6 +1422,41 @@ class WorkflowEditorDialog(QDialog):
         if path_str:
             self.load_file(Path(path_str))
 
+    def _prepare_tool(self):
+        if self.source_edit.document().isModified() and not self._apply_source_json():
+            return False
+        self._apply_step_form()
+        if self._drafts or self._global_errors:
+            self._run_validation_and_show()
+            return False
+        return True
+
+    def _edit_pages(self):
+        if not self._prepare_tool():
+            return
+        from ui.page_editor import PageEditor
+        try:
+            editor = PageEditor(self._data, self._current_file or TASKS_DIR / "new.json", self)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "无法打开页面图", str(exc))
+            return
+        if editor.exec() and editor.model.task != self._data:
+            self._push_undo()
+            self._data = editor.model.task
+            self._dirty = True
+            self._refresh_all(auto_layout=False)
+        editor.deleteLater()
+
+    def _replay(self):
+        if not self._prepare_tool():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择离线录制", str(ROOT), "回放文件 (*.json)")
+        if path:
+            from ui.replay import ReplayDialog
+            dlg = ReplayDialog(self._data, self._current_file or TASKS_DIR / "new.json", path, self)
+            dlg.exec()
+            dlg.deleteLater()
+
     def _debug(self) -> None:
         if not self._on_save():
             return
@@ -1454,7 +1539,7 @@ class WorkflowEditorDialog(QDialog):
                 from tools.validate_tasks import validate_task_data
 
                 data = json.loads(self.source_edit.toPlainText()) if editing_source else self._data
-                res = validate_task_data(data, base_dir=ROOT)
+                res = validate_task_data(data, base_dir=ROOT, source_name=str(self._current_file or TASKS_DIR / "new.json"))
                 errors = list(res.get("errors", []))
                 warnings = list(res.get("warnings", []))
                 ok = bool(res.get("ok", len(errors) == 0))
@@ -1821,7 +1906,7 @@ class WorkflowEditorDialog(QDialog):
         if isinstance(watchdogs, list):
             for watchdog in watchdogs:
                 if isinstance(watchdog, dict):
-                    yield watchdog, ("next",)
+                    yield watchdog, ("next", "onlySteps")
 
     def _on_delete_step(self) -> None:
         steps = self._data.get("steps") or {}
@@ -1907,6 +1992,12 @@ class WorkflowEditorDialog(QDialog):
     # -------------------------------------------------------------------------
 
     def _refresh_all(self, auto_layout: bool = False) -> None:
+        from tools.validate_tasks import merge_project
+        try:
+            pages = merge_project(self._data, self._current_file or TASKS_DIR / "new.json").get("pages", {})
+            self._page_names = list(pages) if isinstance(pages, dict) else []
+        except (OSError, ValueError):
+            self._page_names = []
         self._update_title_bar()
         self._loading_global = True
         try:
@@ -1971,6 +2062,12 @@ class WorkflowEditorDialog(QDialog):
             self.step_desc_edit.setText(str(step.get("description", "")))
             self.step_enabled_chk.setChecked(bool(step.get("enabled", True)))
             self.step_action_combo.setCurrentText(str(step.get("action", "noop")))
+            self.goto_page.clear()
+            self.goto_page.addItems(self._page_names)
+            self.goto_page.setEnabled(step.get("action") == "goto")
+            destination = step.get("params", {})
+            self.goto_page.setCurrentIndex(self.goto_page.findText(str(destination.get("page", "")))
+                                           if isinstance(destination, dict) else -1)
 
             rec = step.get("recognizer")
             self.rec_invert.setChecked(False)
@@ -2028,6 +2125,7 @@ class WorkflowEditorDialog(QDialog):
             self.sp_before.setValue(self._numeric(step.get("beforeDelayMs", 0), 0, int))
             self.sp_after.setValue(self._numeric(step.get("afterDelayMs", 0), 0, int))
             self.sp_repeat.setValue(self._numeric(step.get("repeat", 1), 1, int))
+            self.precise_click.setChecked(bool(step.get("preciseClick", False)))
             offset = step.get("offset")
             if isinstance(offset, list) and len(offset) == 2:
                 self.sp_off_x.setValue(self._numeric(offset[0], 0))
@@ -2039,6 +2137,17 @@ class WorkflowEditorDialog(QDialog):
             for key, edit in self.trans_edits.items():
                 edit.setText(", ".join(_as_step_list(step.get(key))))
 
+            policy = step.get("recovery")
+            policy = policy if isinstance(policy, dict) else {}
+            self.recovery_mode.setCurrentIndex(max(0, self.recovery_mode.findData(policy.get("mode", ""))))
+            self.recovery_delay.setValue(self._numeric(policy.get("delayMs"), 0))
+            self.recovery_limit.setValue(self._numeric(policy.get("maxAttempts"), 1))
+            self.recovery_page.clear()
+            self.recovery_page.addItems(list(getattr(self, "_page_names", [])))
+            self.recovery_page.setCurrentText(str(policy.get("page", "")))
+            self._recovery_changed()
+            condition = step.get("when")
+            self.when_edit.setPlainText(json.dumps(condition, ensure_ascii=False) if condition is not None else "")
             params = step.get("params")
             self.step_params_edit.setPlainText(
                 json.dumps(params, ensure_ascii=False, indent=2) if params is not None else ""
@@ -2046,6 +2155,7 @@ class WorkflowEditorDialog(QDialog):
             self._loaded_fields = self._step_fields()
             if step_id in self._drafts:
                 draft = self._drafts[step_id]
+                self.when_edit.setPlainText(draft["when"])
                 self.step_params_edit.setPlainText(draft["params"])
                 self.rec_extra_json.setPlainText(draft["recognizer"])
                 self.rec_direct_edit.setText(draft["direct"])
@@ -2096,20 +2206,45 @@ class WorkflowEditorDialog(QDialog):
             self.roi_use.isChecked(), self.roi_x.value(), self.roi_y.value(), self.roi_w.value(), self.roi_h.value(),
         )
 
+    def _choose_goto(self):
+        if self._loading_form or self.step_action_combo.currentText() != "goto":
+            return
+        try:
+            params = json.loads(self.step_params_edit.toPlainText().strip() or "{}")
+            if not isinstance(params, dict):
+                raise ValueError("请先将 params 变量改为对象")
+        except ValueError as exc:
+            QMessageBox.warning(self, "无法选择目标", str(exc))
+            return
+        params["page"] = self.goto_page.currentText()
+        self.step_params_edit.setPlainText(json.dumps(params, ensure_ascii=False, indent=2))
+
+    def _recovery_changed(self):
+        mode = self.recovery_mode.currentData()
+        self.recovery_page.setEnabled(mode == "renavigate")
+        self.recovery_limit.setEnabled(bool(mode))
+        self.recovery_delay.setEnabled(bool(mode))
+        self._apply_step_form()
+
     def _step_fields(self) -> dict[str, Any]:
         return {
             "description": self.step_desc_edit.text(), "enabled": self.step_enabled_chk.isChecked(),
+            "when": self.when_edit.toPlainText(),
+            "recovery": (self.recovery_mode.currentData(), self.recovery_limit.value(),
+                         self.recovery_delay.value(), self.recovery_page.currentText().strip()),
             "action": self.step_action_combo.currentText(), "params": self.step_params_edit.toPlainText(),
             "timeoutMs": self.sp_timeout.value(), "intervalMs": self.sp_interval.value(),
             "retries": self.sp_retries.value(), "beforeDelayMs": self.sp_before.value(),
             "afterDelayMs": self.sp_after.value(), "repeat": self.sp_repeat.value(),
             "offset": (self.sp_off_x.value(), self.sp_off_y.value()),
+            "preciseClick": self.precise_click.isChecked(),
             **{key: spin.value() for key, spin in self.retry_fields.items()},
             **{key: edit.text() for key, edit in self.trans_edits.items()},
         }
 
     def _invalid_form(self, error: str) -> None:
         self._drafts[self._selected_step_id] = {
+            "when": self.when_edit.toPlainText(),
             "error": error, "params": self.step_params_edit.toPlainText(),
             "recognizer": self.rec_extra_json.toPlainText(), "direct": self.rec_direct_edit.text(),
         }
@@ -2148,6 +2283,7 @@ class WorkflowEditorDialog(QDialog):
             updated["enabled"] = False
 
         updated["action"] = self.step_action_combo.currentText().strip() or "noop"
+        self.goto_page.setEnabled(updated["action"] == "goto")
 
         rtype = self.rec_type_combo.currentText()
         rec_fields = self._recognizer_fields()
@@ -2266,6 +2402,10 @@ class WorkflowEditorDialog(QDialog):
             updated["afterDelayMs"] = self.sp_after.value()
         else:
             updated.pop("afterDelayMs", None)
+        if self.precise_click.isChecked():
+            updated["preciseClick"] = True
+        else:
+            updated.pop("preciseClick", None)
         if self.sp_repeat.value() > 1:
             updated["repeat"] = self.sp_repeat.value()
         else:
@@ -2282,6 +2422,32 @@ class WorkflowEditorDialog(QDialog):
             else:
                 updated.pop(key, None)
 
+        if fields["recovery"] != self._loaded_fields["recovery"]:
+            mode, limit, delay, page = fields["recovery"]
+            if mode:
+                policy = updated.get("recovery")
+                policy = policy if isinstance(policy, dict) else {}
+                policy.update(mode=mode, maxAttempts=limit, delayMs=delay)
+                if mode == "renavigate":
+                    policy["page"] = page
+                else:
+                    policy.pop("page", None)
+                updated["recovery"] = policy
+            else:
+                updated.pop("recovery", None)
+        if fields["when"] != self._loaded_fields["when"]:
+            raw = fields["when"].strip()
+            if raw:
+                try:
+                    condition = raw if raw.startswith("$vars.") else json.loads(raw)
+                    if not isinstance(condition, dict) and not (isinstance(condition, str) and condition.startswith("$vars.")):
+                        raise ValueError("需要识别器 JSON 对象或 $vars 引用")
+                    updated["when"] = condition
+                except ValueError as exc:
+                    return self._invalid_form(f"when · {exc}")
+            else:
+                updated.pop("when", None)
+
         if fields["params"] != self._loaded_fields["params"]:
             raw_params = fields["params"].strip()
             if raw_params:
@@ -2294,6 +2460,9 @@ class WorkflowEditorDialog(QDialog):
                     return self._invalid_form(f"params · {exc}")
             else:
                 updated.pop("params", None)
+        destination = updated.get("params", {})
+        self.goto_page.setCurrentIndex(self.goto_page.findText(str(destination.get("page", "")))
+                                       if isinstance(destination, dict) else -1)
         was_invalid = self._drafts.pop(self._selected_step_id, None)
         for key, value in fields.items():
             if self._loaded_fields[key] == value:
@@ -2309,7 +2478,7 @@ class WorkflowEditorDialog(QDialog):
         steps[self._selected_step_id] = updated
         self._dirty = True
         self._update_title_bar()
-        if self.sender() in (self.step_params_edit, self.rec_extra_json):
+        if self.sender() in (self.step_params_edit, self.rec_extra_json, self.when_edit):
             node = self._nodes.get(self._selected_step_id)
             if node:
                 node.step_data = updated

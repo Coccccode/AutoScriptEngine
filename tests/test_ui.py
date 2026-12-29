@@ -189,6 +189,236 @@ class UiTests(unittest.TestCase):
         self.assertEqual(result["steps"]["s"]["retryDelayMs"], 250)
         editor.deleteLater()
 
+    def test_guard_form_and_rename(self):
+        task = {
+            "schemaVersion": 2, "entry": "start",
+            "vars": {"sold": {"type": "ocr", "text": "售罄"}},
+            "steps": {"start": {"action": "noop", "next": "ok", "exceptions": ["stop"]},
+                      "ok": {"when": {"type": "ocr", "text": "成功"}},
+                      "stop": {"action": "stop", "when": "$vars.sold"}},
+            "watchdogs": [{"onlySteps": "stop", "pollMs": 200, "recognizer": "$vars.sold"}],
+        }
+        save_json(self.path, task)
+        editor = WorkflowEditorDialog(self.path)
+        editor._on_node_selected("start")
+        self.assertEqual(editor.trans_edits["exceptions"].text(), "stop")
+        editor._on_node_selected("stop")
+        editor.step_id_edit.setText("soldOut")
+        editor._on_rename_step_id()
+        self.assertEqual(editor._data["steps"]["start"]["exceptions"], ["soldOut"])
+        self.assertEqual(editor._data["watchdogs"][0]["onlySteps"], "soldOut")
+        editor.when_edit.setPlainText("{")
+        editor._on_node_selected("start")
+        self.assertFalse(editor._run_validation()[0])
+        editor._on_node_selected("soldOut")
+        self.assertEqual(editor.when_edit.toPlainText(), "{")
+        editor.when_edit.setPlainText("$vars.sold")
+        self.assertTrue(editor._run_validation()[0])
+        self.assertTrue(editor._on_save())
+        result = json.loads(self.path.read_text())
+        self.assertEqual(result["steps"]["soldOut"], task["steps"]["stop"])
+        self.assertEqual(result["steps"]["start"]["next"], "ok")
+        editor.deleteLater()
+
+    def test_project_reuse_and_validation(self):
+        from tools.validate_tasks import merge_project, validate_task_file
+        project_path = self.path.parent / "project.json"
+        project = {"defaults": {"timeoutMs": 500}, "vars": {"title": {"type": "ocr", "text": "店铺"}},
+                   "pages": {"shop": {"when": "$vars.title"}}}
+        save_json(project_path, project)
+        task = {"schemaVersion": 2, "project": "project.json", "entry": "start",
+                "defaults": {"intervalMs": 100},
+                "steps": {"start": {"action": "goto", "params": {"page": "shop"}, "next": "ok"},
+                          "ok": {"action": "noop", "when": "$vars.title"}}}
+        save_json(self.path, task)
+        self.assertTrue(validate_task_file(self.path)["ok"])
+        self.assertEqual(merge_project(task, self.path)["defaults"], {"intervalMs": 100, "timeoutMs": 500})
+        editor = WorkflowEditorDialog(self.path)
+        editor._on_node_selected("start")
+        editor.step_desc_edit.setText("导航")
+        editor._apply_step_form()
+        self.assertTrue(editor._run_validation()[0])
+        self.assertTrue(editor._on_save())
+        task["steps"]["start"]["description"] = "导航"
+        self.assertEqual(json.loads(self.path.read_text()), task)
+        self.assertEqual(json.loads(project_path.read_text()), project)
+        editor.deleteLater()
+        project_path.unlink()
+        self.assertIn("project", str(validate_task_file(self.path)["errors"]))
+
+    def test_input_profiles_and_preview(self):
+        from ui.dialogs import SettingsDialog
+        from ui.humanization import PRESETS
+        cfg = {"controlMode": "adb", "humanizeInput": False,
+               "humanization": {"maxOffsetPx": 12, "custom": "keep"}}
+        dlg = SettingsDialog(cfg)
+        tab = dlg.humanization
+        self.assertFalse(tab.form.isEnabled())
+        self.assertEqual(tab.values()["maxOffsetPx"], 12)
+        for name, values in PRESETS.items():
+            tab.apply_preset(name)
+            self.assertTrue(tab.form.isEnabled())
+            self.assertEqual(dlg.values()["humanization"], dict(values, custom="keep", trajectory="onnx", moveBeforeClick=False))
+        self.assertEqual(dlg.values()["controlMode"], "adb")
+        self.assertFalse(tab.move_before_click.isEnabled())
+        dlg.capture_backend.setCurrentText("x11" if sys.platform != "win32" else "gdi")
+        if dlg.capture_backend.currentText() != "auto":
+            self.assertTrue(tab.move_before_click.isEnabled())
+        tab.trajectory.setCurrentIndex(tab.trajectory.findData("mousecrack"))
+        tab.apply_preset("自然")
+        self.assertEqual(dlg.values()["humanization"]["trajectory"], "mousecrack")
+        if engine.native_ocr_available():
+            self.assertIn("Mousecrack Standard", tab.status.text())
+            self.assertIn("ms", tab.status.text())
+        from ui.humanization import preview_points
+        self.assertEqual(list(preview_points([(0, 0), (10, 30), (40, 0)], [0, .25, 1])),
+                         [(0, 0), (20, 20), (40, 0)])
+        tab.trajectory.setCurrentIndex(tab.trajectory.findData("bezier"))
+        tab.move_before_click.setChecked(True)
+        tab.apply_preset("自然")
+        self.assertIn("贝塞尔", tab.status.text())
+        self.assertTrue(tab.values()["moveBeforeClick"])
+        self.assertEqual(tab.values()["trajectory"], "bezier")
+        low, high = tab.fields["pauseMs"]
+        low.setValue(500)
+        self.assertEqual(high.value(), 500)
+        high.setValue(10)
+        self.assertEqual(low.value(), 10)
+        self.assertEqual(cfg["humanization"], {"maxOffsetPx": 12, "custom": "keep"})
+        self.assertFalse(tab.preview.pixmap().isNull())
+        self.assertEqual(engine.preview_humanization({}, False)["clicks"], [[36, 18]] * 64)
+        with self.assertRaises(ValueError):
+            engine.preview_humanization({"holdMs": [50, 5]})
+        for invalid in ({"humanization": []}, {"humanizeInput": "false"},
+                        {"humanization": {"trajectory": "abc"}}, {"humanization": {"moveBeforeClick": 1}},
+                        {"humanization": {"maxOffsetPx": True}}, {"humanization": {"pauseMs": [20, 5]}}):
+            save_json(self.path, {"controlMode": "adb", **invalid})
+            with self.assertRaises(ValueError):
+                InstanceState("demo", self.path, None).load_config()
+        dlg.deleteLater()
+
+    def test_precise_click_editor(self):
+        from tools.validate_tasks import validate_task_file
+        task = {"schemaVersion": 2, "entry": "start", "steps": {"start": {
+            "action": "click", "recognizer": {"type": "direct", "box": [5, 6, 20, 21]}}}}
+        save_json(self.path, task)
+        editor = WorkflowEditorDialog(self.path)
+        editor._on_node_selected("start")
+        editor.precise_click.setChecked(True)
+        self.assertTrue(editor._on_save())
+        task["steps"]["start"]["preciseClick"] = True
+        self.assertEqual(json.loads(self.path.read_text()), task)
+        editor.precise_click.setChecked(False)
+        self.assertTrue(editor._on_save())
+        self.assertNotIn("preciseClick", json.loads(self.path.read_text())["steps"]["start"])
+        editor.deleteLater()
+        task["steps"]["start"]["preciseClick"] = "yes"
+        save_json(self.path, task)
+        self.assertFalse(validate_task_file(self.path)["ok"])
+
+    def test_ocr_backend_roundtrip(self):
+        from ui.dialogs import SettingsDialog
+        settings = {"ocr": {"backend": "native", "port": 9865, "custom": "keep"}}
+        dlg = SettingsDialog(settings)
+        self.assertFalse(dlg.ocr_port.isEnabled())
+        self.assertEqual(dlg.values()["ocr"]["backend"], "native")
+        dlg.ocr_backend.setCurrentIndex(dlg.ocr_backend.findData("tcp"))
+        self.assertTrue(dlg.ocr_port.isEnabled())
+        self.assertEqual(dlg.values()["ocr"]["port"], 9865)
+        self.assertEqual(dlg.values()["ocr"]["custom"], "keep")
+        dlg.deleteLater()
+
+    def test_page_graph_dialog(self):
+        from ui.page_editor import PageEditor
+        task = {"schemaVersion": 2, "entry": "go", "steps": {
+            "go": {"action": "goto", "params": {"page": "store", "maxHops": 2}},
+            "recover": {"recovery": {"mode": "renavigate", "page": "store"}}}}
+        editor = PageEditor(task, self.path)
+        model = editor.model
+        model.update("", "home", {"type": "ocr", "text": "Home"})
+        model.update("", "store", {"type": "ocr", "text": "Shop"})
+        model.link("home", "store", {"type": "ocr", "text": "Enter"})
+        model.update("store", "shop", {"type": "ocr", "text": "Shop"})
+        self.assertEqual(model.task["steps"]["go"]["params"]["page"], "shop")
+        self.assertEqual(model.task["steps"]["recover"]["recovery"]["page"], "shop")
+        self.assertEqual(model.route("home", "shop"), ["home", "shop"])
+        self.assertEqual(model.route("shop", "home"), [])
+        with self.assertRaises(ValueError):
+            model.remove("shop")
+        editor.refresh("home")
+        self.assertEqual(len(editor.nodes), 2)
+        self.assertEqual(len(editor.edges), 1)
+        editor.nodes["shop"].setPos(220, 340)
+        editor.accept()
+        self.assertEqual(model.task["pagePositions"]["shop"], [220, 340])
+        self.assertNotIn("pages", task)
+        editor.deleteLater()
+
+    def test_project_page_override(self):
+        from ui.page_editor import PageEditor
+        path = Path(__file__).resolve().parents[1] / "examples/shop/tasks/inspect.json"
+        task = json.loads(path.read_text(encoding="utf-8"))
+        editor = PageEditor(task, path)
+        editor.model.update("home", "home", {"type": "ocr", "text": "替换"})
+        self.assertEqual(editor.model.shared["home"]["when"], "$vars.homeTitle")
+        self.assertEqual(list(editor.model.task["pages"]), ["home"])
+        self.assertIn("links", editor.model.task["pages"]["home"])
+        editor.model.remove("home")
+        self.assertEqual(editor.model.pages["home"]["when"], "$vars.homeTitle")
+        editor.deleteLater()
+
+    def test_recovery_and_goto_forms(self):
+        source = Path(__file__).resolve().parents[1] / "examples/shop/recover.json"
+        from ase_sdk import Workflow
+        task = Workflow.load(source).build()
+        save_json(self.path, task)
+        editor = WorkflowEditorDialog(self.path)
+        editor._on_node_selected("notice")
+        editor.recovery_mode.setCurrentIndex(editor.recovery_mode.findData("renavigate"))
+        editor.recovery_page.setCurrentText("shop")
+        editor.recovery_limit.setValue(3)
+        editor._on_node_selected("open")
+        editor.goto_page.setCurrentText("home")
+        editor._choose_goto()
+        self.assertTrue(editor._on_save())
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["open"]["params"]["page"], "home")
+        self.assertEqual(saved["steps"]["notice"]["recovery"],
+                         {"mode": "renavigate", "maxAttempts": 3, "page": "shop", "delayMs": 0})
+        editor.deleteLater()
+
+    def test_replay_dialog(self):
+        from ui.replay import ReplayDialog
+        root = Path(__file__).resolve().parents[1] / "examples/shop"
+        source = root / "recover.json"
+        task = json.loads(source.read_text(encoding="utf-8"))
+        dialog = ReplayDialog(task, source, root / "recovery_frames.json")
+        self.assertTrue(dialog.worker.wait(5000))
+        self.app.processEvents()
+        self.assertIsNotNone(dialog.worker.result, dialog.worker.error)
+        self.assertEqual(dialog.worker.result.steps, ["open", "notice", "ready"])
+        self.assertEqual(dialog.frames.count(), 5)
+        dialog.frames.setCurrentRow(3)
+        self.assertIn("recovery_started", dialog.timeline.toPlainText())
+        self.assertFalse(dialog.preview.pixmap().isNull())
+        dialog.deleteLater()
+
+    def test_invalid_decisions(self):
+        from tools.validate_tasks import validate_task_data
+        task = {
+            "schemaVersion": 2, "entry": "s",
+            "pages": {"p": {"when": {"type": "direct", "x": 1, "y": 2},
+                            "links": [{"to": "unknown", "target": False}]}},
+            "steps": {"s": {"action": "goto", "params": {"page": "unknown", "maxHops": 0},
+                            "next": "normal", "exceptions": ["oops", "oops"]},
+                      "normal": {"action": "noop"}, "oops": {"when": "$vars.missing"}},
+            "watchdogs": [{"onlySteps": ["missing"], "pollMs": -1, "recognizer": {"type": "ocr"}}],
+        }
+        errors = str(validate_task_data(task)["errors"])
+        for field in ("normal", "duplicate", "params.page", "maxHops", "links[0].to", "links[0].target",
+                      "pages.p.when", "steps.oops", "onlySteps", "pollMs"):
+            self.assertIn(field, errors)
+
     def test_validate_debug_and_retry(self):
         from tools.validate_tasks import validate_task_data
         task = dict(schemaVersion=2, entry="s", breakpoints=["x"], defaults={"retryBackoff": 0.1},
@@ -249,6 +479,14 @@ class BridgeTests(unittest.TestCase):
         save_json(Path(self.cfg), dict(controlMode="window", captureBackend="x11",
                                       windowName="ASE-NoSuchTarget-821689", saveFailureSnapshots=False))
         save_json(self.task, dict(entry="s", steps={"s": {"action": "noop"}}))
+
+    def test_in_memory_sdk_run(self):
+        from ase_sdk import Workflow
+        logs = []
+        task = Workflow("in_memory").then("log", message="hello SDK")
+        self.assertTrue(task.run(self.cfg, log=logs.append))
+        self.assertTrue(any("hello SDK" in line for line in logs))
+        self.assertFalse(engine.is_task_running(self.cfg))
 
     def test_debug_step_continue_and_stop(self):
         save_json(self.task, dict(entry="a", breakpoints=["c"], steps={

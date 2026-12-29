@@ -10,6 +10,7 @@
 #include <opencv2/imgcodecs.hpp>
 
 #include "ase/Logger.hpp"
+#include "ase/NativeOcr.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -600,6 +601,12 @@ std::unordered_map<std::string, std::shared_ptr<PaddleOcrClient>> g_pool;
 
 std::shared_ptr<IOcrEngine> OcrServicePool::acquire(const OcrClientOptions& options)
 {
+	if (options.backend != "auto" && options.backend != "native" && options.backend != "tcp")
+		throw std::invalid_argument("Unknown OCR backend: " + options.backend);
+	const bool defaults = options.host == "127.0.0.1" && options.port == 8888 &&
+		options.executablePath.empty() && options.configName == "config_chinese.txt";
+	if (options.backend == "native" || (options.backend == "auto" && defaults && nativeOcrAvailable()))
+		return nativeOcrEngine();
 	std::lock_guard<std::mutex> lock(g_poolMutex);
 	const std::string key = nlohmann::json::array({options.host, options.port, options.configName,
 		options.executablePath, options.autoStart, options.socketTimeoutMs}).dump();

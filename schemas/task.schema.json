@@ -89,6 +89,32 @@
         "$ref": "#/definitions/watchdog"
       }
     },
+    "project": { "type": "string", "minLength": 1 },
+    "pagePositions": {
+      "type": "object",
+      "additionalProperties": { "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"} }
+    },
+    "pages": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["when"],
+        "properties": {
+          "when": { "$ref": "#/definitions/recognizerOrVar" },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["to", "target"],
+              "properties": {
+                "to": { "type": "string", "minLength": 1 },
+                "target": { "$ref": "#/definitions/recognizerOrVar" }
+              }
+            }
+          }
+        }
+      }
+    },
     "steps": {
       "type": "object",
       "minProperties": 1,
@@ -127,6 +153,7 @@
           "type": "string",
           "enum": [
             "noop",
+            "goto",
             "click",
             "doubleClick",
             "longClick",
@@ -566,6 +593,11 @@
         "offset": {
           "$ref": "#/definitions/offsetPair"
         },
+        "preciseClick": {
+          "type": "boolean",
+          "default": false,
+          "description": "Disable coordinate jitter for this step and use the center of direct boxes. Timing is unchanged."
+        },
         "beforeDelayMs": {
           "type": "integer",
           "minimum": 0,
@@ -578,6 +610,8 @@
           "default": 500,
           "description": "Delay in milliseconds after executing the watchdog action."
         },
+        "pollMs": { "type": "integer", "minimum": 0, "default": 0 },
+        "onlySteps": { "$ref": "#/definitions/stepRefList" },
         "maxTriggers": { "type": "integer", "minimum": 0, "default": 0 },
         "cooldownMs": {
           "type": "integer",
@@ -605,7 +639,34 @@
     "step": {
       "type": "object",
       "description": "Single state-machine step inside `steps`.",
+      "if": { "required": ["action"], "properties": { "action": { "const": "goto" } } },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["page"],
+            "properties": {
+              "page": { "type": "string", "minLength": 1 },
+              "maxHops": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 12 }
+            }
+          }
+        }
+      },
       "properties": {
+        "when": { "$ref": "#/definitions/recognizerOrVar" },
+        "exceptions": { "$ref": "#/definitions/stepRefList" },
+        "recovery": {
+          "type": "object",
+          "required": ["mode"],
+          "properties": {
+            "mode": { "enum": ["resume", "retry", "skip", "renavigate", "stop"] },
+            "maxAttempts": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 1 },
+            "delayMs": { "type": "integer", "minimum": 0, "maximum": 600000, "default": 0 },
+            "page": { "type": "string", "minLength": 1 }
+          },
+          "if": { "properties": { "mode": { "const": "renavigate" } } },
+          "then": { "required": ["page"] }
+        },
         "description": {
           "type": "string",
           "description": "Human-readable log description of this step."
@@ -634,6 +695,11 @@
           "type": "integer",
           "minimum": 10,
           "description": "Polling interval in milliseconds between recognition attempts."
+        },
+        "preciseClick": {
+          "type": "boolean",
+          "default": false,
+          "description": "Disable coordinate jitter for this step and use the center of direct boxes. Timing is unchanged."
         },
         "beforeDelayMs": {
           "type": "integer",

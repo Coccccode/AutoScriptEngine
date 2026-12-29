@@ -17,7 +17,15 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_FILES = (
     "LICENSE.txt", "README.md", "requirements.txt", "task_ui.py",
     "docs/WORKFLOW_GUIDE.md", "docs/ARCHITECTURE.md", "docs/RELEASE.md", "docs/RELEASE_NOTES.md",
-    "schemas/config.schema.json", "schemas/task.schema.json",
+    "schemas/config.schema.json", "schemas/task.schema.json", "schemas/project.schema.json",
+    "examples/shop/enter.png", "examples/shop/read_text.json", "examples/shop/ocr_frames.json",
+    "examples/shop/recording.json", "examples/shop/recover.json", "examples/shop/recovery_frames.json",
+    "ase_sdk/__init__.py", "ase_sdk/__main__.py", "docs/SDK_REPLAY.md",
+    "third_party/cursor/model.onnx", "third_party/cursor/LICENSE", "third_party/cursor/README.md",
+    "third_party/cursor/mousecrack/step.onnx", "third_party/cursor/mousecrack/LICENSE",
+    "third_party/cursor/mousecrack/README.md",
+    "ui/humanization.py", "ui/page_editor.py", "ui/replay.py",
+    "examples/shop/project.json", "examples/shop/tasks/inspect.json", "docs/NAVIGATION.md",
     "tasks/self_check.json", "tasks/start.json", "tasks/JieJieKa.json",
     "tools/validate_tasks.py", "tools/ocr_server.py",
     "plugins/__init__.py", "plugins/jiejieka/__init__.py", "plugins/jiejieka/plugin.py",
@@ -31,6 +39,14 @@ def stage(destination: Path, build: Path):
     exe = "ase_cli.exe" if os.name == "nt" else "ase_cli"
     extension = "autoscript_engine" + sysconfig.get_config_var("EXT_SUFFIX")
     files = {name: ROOT / name for name in RUNTIME_FILES}
+    if __package__:
+        from .prepare_ocr import MODEL_FILES, TARGETS
+    else:
+        from prepare_ocr import MODEL_FILES, TARGETS
+    assets = [*MODEL_FILES, *TARGETS[platform.system()][2], "LICENSE", "ThirdPartyNotices.txt", "MODELS.txt", "Apache-2.0"]
+    for asset in assets:
+        name = "vendor/ocr/" + asset
+        files[name] = ROOT / name
     files["configs/config.json"] = ROOT / "configs/config.example.json"
     for output, parent in ((exe, build), (extension, ROOT)):
         source = parent / "Release" / output if os.name == "nt" else parent / output
@@ -41,6 +57,14 @@ def stage(destination: Path, build: Path):
         target = destination / name
         target.parent.mkdir(exist_ok=True, parents=True)
         shutil.copy2(source, target)
+        if os.name == "posix" and name.startswith("vendor/ocr/"):
+            target.chmod(0o644)
+    cursor_digest = hashlib.sha256((destination / "third_party/cursor/model.onnx").read_bytes()).hexdigest()
+    if cursor_digest != "72a01a9d72aef7ac202d5317bef5f45188332684200ff3af8e7ee5bd1e6ede1e":
+        raise ValueError("Unexpected cursor trajectory weights")
+    step = destination / "third_party/cursor/mousecrack/step.onnx"
+    if hashlib.sha256(step.read_bytes()).hexdigest() != "8765ccb817babd8abeaea809632f42a49a5a948ada7ecb04568df3004ed48e32":
+        raise ValueError("Unexpected Mousecrack Standard weights")
     config = json.loads((destination / "configs/config.json").read_text(encoding="utf-8"))
     if (config["schedule"]["enabled"] is not False or config["taskFile"] != "self_check.json"
             or config.get("device") or config.get("deviceSerial") or config.get("playlist")
@@ -105,6 +129,8 @@ def smoke_test(directory: Path, exe: str, desktop: str | None):
         subprocess.run([str(directory / desktop), "--self-check"], cwd=directory.parent,
                        env=env, check=True, timeout=90)
     for command in (
+        [str(directory / exe), "--ocr-check"],
+        [str(directory / exe), "--trajectory-check"],
         [str(directory / exe), "--task", "self_check"],
         [sys.executable, "-c", """
 from pathlib import Path
@@ -114,6 +140,21 @@ assert engine and hasattr(engine, "step_task")
 assert Path(engine.__file__).resolve().parent == Path.cwd()
 load_plugins()
 assert "jiejieka.collect_cards" in engine.list_actions()
+assert engine.native_ocr_available()
+preview = engine.preview_humanization({})
+assert len(preview["clicks"]) == 64 and preview["trajectory"] == "onnx"
+mdn = engine.preview_humanization({"trajectory": "mousecrack"})
+assert mdn["trajectory"] == "mousecrack" and mdn["predictedMs"] > 0
+assert len(mdn["timeFractions"]) == len(mdn["path"]) == 31
+assert "goto" in engine.list_actions()
+from ase_sdk import Workflow
+from ui.page_editor import PageEditor
+from ui.replay import ReplayDialog
+assert Workflow.load("examples/shop/tasks/inspect.json").replay("examples/shop/recording.json").ok
+assert Workflow.load("examples/shop/read_text.json").replay("examples/shop/ocr_frames.json").ok
+assert Workflow.load("examples/shop/recover.json").replay("examples/shop/recovery_frames.json").ok
+from tools.validate_tasks import validate_task_file
+assert validate_task_file("examples/shop/tasks/inspect.json")["ok"]
 assert engine.run_task("tasks/self_check.json")
 engine.shutdown()
 """],

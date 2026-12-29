@@ -1,0 +1,19 @@
+{
+  "$schema": "../../../schemas/task.schema.json",
+  "schemaVersion": 2,
+  "name": "查看库存",
+  "project": "../project.json",
+  "entry": "open",
+  "steps": {
+    "open": {
+      "action": "goto",
+      "params": {"page": "shop", "maxHops": 3},
+      "next": ["available"],
+      "exceptions": ["soldOut"],
+      "onTimeout": "unknown"
+    },
+    "available": {"when": "$vars.available", "action": "log", "message": "商品有库存"},
+    "soldOut": {"when": "$vars.soldOut", "action": "log", "message": "商品已售罄，跳过"},
+    "unknown": {"action": "stop", "success": false, "message": "无法确认页面或库存"}
+  }
+}

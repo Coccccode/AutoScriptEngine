@@ -28,7 +28,7 @@ bool isEnvNonEmpty(const char* name)
 #endif
 } // namespace
 
-std::unique_ptr<IController> ControllerFactory::create(const InstanceConfig& config)
+static std::unique_ptr<IController> createBackend(const InstanceConfig& config)
 {
 	if (config.controlMode == ControlMode::Adb)
 	{
@@ -80,6 +80,12 @@ std::unique_ptr<IController> ControllerFactory::create(const InstanceConfig& con
 #else
 	throw std::runtime_error("Window backend not compiled");
 #endif
+}
+
+std::unique_ptr<CachedController> ControllerFactory::create(const InstanceConfig& config, const std::string& instanceKey)
+{
+	return std::make_unique<CachedController>(createBackend(config), instanceKey, instanceKey.empty() ? -1 : 250,
+		config.humanizeInput ? std::optional(config.humanization) : std::nullopt);
 }
 
 std::vector<WindowInfo> ControllerFactory::listWindows(const std::string& targetChildClass)

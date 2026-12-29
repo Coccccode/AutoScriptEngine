@@ -29,6 +29,14 @@ def main() -> None:
         task = TASKS_DIR / "self_check.json"
         if engine is None or "jiejieka" not in load_plugins() or not validate_task(task)[0]:
             raise SystemExit(1)
+        if getattr(sys, "frozen", False):
+            for mode in ("onnx", "mousecrack"):
+                if engine.preview_humanization({"trajectory": mode})["trajectory"] != mode:
+                    raise SystemExit(f"Built-in trajectory model unavailable ({mode})")
+            from ase_sdk import Workflow
+            demo = TASKS_DIR.parent / "examples" / "shop"
+            if not Workflow.load(demo / "read_text.json").replay(demo / "ocr_frames.json").ok:
+                raise SystemExit(1)
         editor = WorkflowEditorDialog(task)
         editor.show()
         app.processEvents()

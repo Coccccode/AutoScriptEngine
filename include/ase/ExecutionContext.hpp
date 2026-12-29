@@ -33,6 +33,8 @@ public:
 
 	// Validate each dispatch, including Python plugin commands and zero-delay repeats.
 	IController& controller();
+	void clickTarget(const MatchResult& target, const nlohmann::json& step,
+		ClickKind kind = ClickKind::Single, cv::Point offset = {});
 	VisionEngine& vision() { return m_vision; }
 	IOcrEngine* ocr() { return m_ocr; }
 	std::vector<OcrResult> recognizeText(const cv::Mat& image, const std::string& config);
@@ -48,6 +50,8 @@ public:
 	nlohmann::json& defaults() { return m_defaults; }
 	const nlohmann::json& defaults() const { return m_defaults; }
 
+	nlohmann::json& pages() { return m_pages; }
+
 	cv::Mat capture();
 	const cv::Mat& lastCapture() const { return m_lastCapture; }
 	cv::Size screenSize();
@@ -60,6 +64,7 @@ public:
 		int intervalMs);
 
 	const std::optional<MatchResult>& lastMatch() const { return m_lastMatch; }
+	void bindMatch(const MatchResult& match, std::uint64_t epoch);
 	void clearLastMatch() { m_lastMatch.reset(); m_matchEpoch.reset(); }
 
 	bool shouldStop() const;
@@ -100,6 +105,7 @@ private:
 	std::string m_instanceKey;
 	nlohmann::json m_state = nlohmann::json::object();
 	nlohmann::json m_defaults = nlohmann::json::object();
+	nlohmann::json m_pages = nlohmann::json::object();
 	cv::Mat m_lastCapture;
 	std::optional<MatchResult> m_lastMatch;
 	std::optional<std::uint64_t> m_matchEpoch;

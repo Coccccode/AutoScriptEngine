@@ -47,7 +47,7 @@ flowchart TD
 ### 2.1 引擎与业务逻辑彻底解耦
 - **反模式（旧版）**：将特定游戏玩法（如阴阳师结界卡的 `PriorityRecord`、跨区收集、滚动回放）硬编码进 C++ `TaskRunner`，导致核心类膨胀且无法复用。
 - **v2 解法**：
-  - C++ 核心只保留通用原语（7 种识别器 + 18 种动作 + 状态流转 + 全局 Watchdog）。
+  - C++ 核心只保留通用原语（7 种识别器 + 19 种动作 + 状态流转 + 按需 Watchdog）。
   - 通过 `ExecutionContext::state`（`nlohmann::json` 黑板）在步骤与插件间共享任意结构化数据。
   - 通过 `ActionRegistry::global()` 支持 C++ 与 Python 双向注册 `namespace.action_name`（如 `jiejieka.collect_cards`），UI 启动时自动扫描 `plugins/*/plugin.py` 并支持热重载。
 

@@ -19,6 +19,7 @@ struct OcrClientOptions
 	std::string configName = "config_chinese.txt";
 	bool autoStart = true;
 	int socketTimeoutMs = 10000;
+	std::string backend = "auto";
 };
 
 class PaddleOcrClient : public IOcrEngine

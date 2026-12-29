@@ -2,6 +2,8 @@
 
 本文档提供 **AutoScriptEngine v2** 工作流配置字段速查、Watchdog 写法与 Python 插件开发规范。完整字段约束见 [schemas/task.schema.json](../schemas/task.schema.json) 与 [schemas/config.schema.json](../schemas/config.schema.json)。
 
+使用 `goto`、共享项目、`when`、`exceptions` 或按需 Watchdog 时，请先阅读[页面导航与局部异常](NAVIGATION.md)。这些字段需要 2.1 版引擎。
+
 ---
 
 ## 1. 任务文件顶层结构 (`tasks/*.json`)
@@ -69,7 +71,8 @@
 - `timeoutMs` / `intervalMs`：覆盖 `defaults` 中的识别超时与轮询间隔
 - `beforeDelayMs` / `afterDelayMs`：执行前/后可打断延时（毫秒）
 - `retries` (`0`) / `retryDelayMs` (`0`)：失败时本步自动重试次数
-- `next`：成功后按顺序尝试候选步骤。所有候选失败后结束任务。如需轮询，请显式设置跳转和重试上限。
+- `next` 指定正常候选。没有进入条件和局部异常时，依次尝试动作。
+- `when` 指定候选的进入条件。`exceptions` 指定局部异常候选。启用条件后在同一轮截图中优先检查局部异常，再检查正常候选，执行首个命中的动作。
 - `onTimeout` / `onFailure`：识别超时优先走前者，其他失败走后者。未配置超时分支时可使用失败分支。
 - `tags`：步骤分类标签数组
 
@@ -77,16 +80,17 @@
 
 Watchdog 通过 defaults.watchdogIntervalSteps 设置巡检间隔，默认每 5 步检查。兼容旧版根级同名字段，根级优先。处理动作失败时不报告恢复成功。
 
-### 18 种内置动作
+### 19 种内置动作
 | `action` | 关键参数 / 字段 | 说明 |
 | :--- | :--- | :--- |
+| `goto` | `params.page`, `params.maxHops` (12) | 自动导航并确认目标页面 |
 | `noop` | `delayMs` | 空操作 + 延时 |
 | `click` | `recognizer`, `offset: [dx, dy]`, `repeat`, `repeatIntervalMs` | 识别并单击（支持偏移与连点） |
 | `doubleClick` | `recognizer`, `offset` | 识别并双击 |
 | `longClick` | `recognizer`, `durationMs` (1000), `offset` | 识别并长按 |
 | `waitFor` | `recognizer`, `timeoutMs` | 等待目标出现（不点击） |
 | `waitVanish` | `recognizer`, `timeoutMs` | 等待目标消失 |
-| `swipe` / `drag` | `params.from: [x1,y1]`, `params.to: [x2,y2]`, `params.durationMs`, `params.jitter` | 拟人化贝塞尔曲线滑动/拖拽 |
+| `swipe` / `drag` | `params.from: [x1,y1]`, `params.to: [x2,y2]`, `params.durationMs`, `params.jitter` | 桌面支持默认 ONNX、Mousecrack Standard 和贝塞尔曲线，ADB 使用直线 |
 | `ocr` | `recognizer`, `saveAs`, `click` (false) | 识别文字并存入 `state[saveAs]`，可选点击 |
 | `keyPress` | `params.key` (`enter`/`esc`/`back`/`home`/`tab`/`space`/`up`...) | 发送按键 |
 | `inputText` | `params.text`, `params.clearFirst` | 输入文本 |
@@ -172,3 +176,50 @@ def register(engine):
 Watchdog 的 maxTriggers 限制单次任务内的触发次数，默认 0 表示不限。周期扫描后继续当前步骤，步骤失败后恢复成功可额外尝试一次。成功处理后若声明 next 则直接跳转，stop 动作立即结束本次流程。将 watchdogIntervalSteps 设为 0 可关闭周期扫描，保留失败时扫描。
 
 OCR 按执行上下文、像素内容和 OCR 配置复用结果，最多缓存 4 张图，图像总量不超过 8 MiB，1 秒过期。有效空结果可复用，服务错误不会缓存。实例配置 ocr.timeoutMs 可设为 100 至 120000 毫秒，默认 10000 毫秒，用于套接字收发，不含 OCR 服务冷启动时间。
+
+## 拟人化输入
+
+在“实例设置 → 拟人化”选择轻快、自然或舒缓，也可以逐项调整。预览使用 C++ 规划器生成 64 个点击样本和一条桌面滑动轨迹，不连接设备。保存后从下一次任务开始使用新设置。不同实例可以独立设置。
+
+旧配置沿用 `humanizeInput` 开关，未提供具体数值时使用自然档。以下是[实例配置示例](../configs/config.example.json)中的相关字段。
+
+```json
+{
+  "humanizeInput": true,
+  "humanization": {
+    "trajectory": "onnx",
+    "moveBeforeClick": false,
+    "maxOffsetPx": 4,
+    "pauseMs": [50, 140],
+    "doubleGapMs": [80, 180],
+    "holdMs": [30, 80],
+    "typingMs": [12, 35],
+    "durationPercent": 10,
+    "curvePercent": 8
+  }
+}
+```
+
+- `maxOffsetPx` 限制每个轴的偏移。OCR、模板、页面导航和 Watchdog 点击保留目标边界。小目标自动缩小采样范围，单像素目标固定落点。直接坐标受屏幕边界限制。
+- `direct.box` 每次连点重新采样区域内落点，双击只采样一次。使用 `random: false` 时固定在中心。两种方式均不再叠加偏移。显式非零 `offset` 应用后也不会再偏移。
+- 时间区间为毫秒，要求最小值不大于最大值。`pauseMs` 是点击、双击、长按、滑动或拖动完成后的停顿，可暂停或停止。双击共用一个落点，两次点击之间仅使用 `doubleGapMs`，暂停会取消第二击。设置业务等待时还要计入脚本原有延时。
+- `durationPercent` 控制滑动、拖动耗时的双向浮动，长按仅向上浮动。脚本中的 `params.jitter` 会先作用于滑动参数。桌面后端默认使用本地 ONNX 轨迹，也可切换 Mousecrack Standard 或贝塞尔曲线。`curvePercent` 约束模型轨迹的横向偏移或贝塞尔控制点的法向偏移，按两端距离的百分比计算。ADB 使用系统直线滑动。
+- `holdMs` 和 `typingMs` 分别控制 Windows、X11 的鼠标按下时间和逐字输入间隔。ADB 与 Wayland 使用各自的整段文本命令。实际耗时也受系统调度与设备通信影响。
+
+工作流编辑器的“精确落点”对应步骤字段 `preciseClick: true`。它保留输入节奏，将点击固定在识别中心或指定坐标，仍应用显式偏移。也可用于 `goto` 内的导航点击以及 Watchdog。Python SDK 示例为 `Workflow().click(ocr("确定"), preciseClick=True)`。
+
+关闭 `humanizeInput` 后，点击和滑动使用固定参数，区域取中心，脚本中的滑动 `jitter` 也会停用。离线回放同样关闭这些随机变化，方便比较多次执行的结果。
+
+### 本地轨迹模型
+
+桌面滑动和拖动默认使用 `trajectory: "onnx"`。C++ 引擎通过内置的 ONNX Runtime 在 CPU 上加载[轨迹模型和 MIT 许可](../third_party/cursor/README.md)，不上传坐标或截图。模型给出 40 个位置估计。引擎将它们映射到实际起点、终点和时间步数，并限制偏移。模型不负责点击时长、按键或文本输入。选择 `"bezier"` 可手动使用贝塞尔曲线。
+
+在“实例设置 → 拟人化 → 桌面轨迹”选择 **Mousecrack Standard**，或把 `humanization.trajectory` 设为 `"mousecrack"`。[模型与许可](../third_party/cursor/mousecrack/README.md)随桌面包发布，直接在 C++ 中离线运行。它根据上一步的位移、间隔以及到目标的剩余距离预测下一步。每次移动单独初始化状态。超过 1000 像素的路径先等比例缩小，生成后再映射回实际画面。
+
+“离线预览”右侧的点按相同时间间隔绘制，点越密表示移动越慢。预测时长是模型原始估计。实际执行将各段间隔按比例缩放到手势总时长，保留脚本设置的时长及其浮动。点击前移动由引擎按距离决定总时长。点击落点、按下时长和打字节奏仍由各自设置控制。
+
+Mousecrack 不可用、两次采样都未收敛或距离不足 3 像素时使用默认 ONNX 模型。默认模型也不可用时使用贝塞尔曲线。起终点相同则原地停留。预览会显示实际使用的模式。
+
+运行 `./ase_cli --trajectory-check`（Windows 使用 `.\ase_cli.exe --trajectory-check`）可在不连接设备的情况下验证两个内置模型。若发生回退，自检会返回失败。保留安装目录下的 `third_party/cursor` 和 `vendor/ocr`，恢复文件后重新打开应用。
+
+**点击前移动** 默认关闭。开启 `moveBeforeClick` 后，Windows 和 X11 在点击前模拟鼠标移动。后台模式从本实例上次落点出发，前台使用目标窗口内的鼠标位置。起点未知、在窗口外或距离小于 8 像素时直接点击。双击只在第一击之前移动。暂停、停止或移动中窗口尺寸改变时取消当前移动，不补发点击。Wayland 和 ADB 不执行点击前移动。

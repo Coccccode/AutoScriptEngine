@@ -1,4 +1,5 @@
 #include "ase/BuiltinActions.hpp"
+#include "PageNavigator.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -556,11 +557,16 @@ std::optional<MatchResult> recognizeDirect(
 		int y2 = ctx.resolveY(spec["box"][3], sz.height);
 		if (x2 < x1) std::swap(x1, x2);
 		if (y2 < y1) std::swap(y1, y2);
-		const bool random = spec.value("random", true);
-		const int px = random ? Random::rangeInt(x1, x2) : (x1 + x2) / 2;
-		const int py = random ? Random::rangeInt(y1, y2) : (y1 + y2) / 2;
-		out.center = cv::Point(px, py);
-		out.bounds = cv::Rect(x1, y1, std::max(1, x2 - x1), std::max(1, y2 - y1));
+		if (x2 < 0 || y2 < 0 || x1 >= sz.width || y1 >= sz.height)
+			throw std::invalid_argument("Direct box outside screen");
+		x1 = std::max(0, x1);
+		y1 = std::max(0, y1);
+		x2 = std::min(sz.width - 1, x2);
+		y2 = std::min(sz.height - 1, y2);
+		out.targetKind = ctx.config().humanizeInput && spec.value("random", true)
+			? TargetKind::RandomBox : TargetKind::Exact;
+		out.center = cv::Point(x1 + (x2 - x1) / 2, y1 + (y2 - y1) / 2);
+		out.bounds = cv::Rect(x1, y1, x2 - x1 + 1, y2 - y1 + 1);
 		return out;
 	}
 
@@ -569,8 +575,11 @@ std::optional<MatchResult> recognizeDirect(
 		const bool pixels = spec.value("unit", "") == "px";
 		const int px = pixels ? spec.at("x").get<int>() : ctx.resolveX(spec["x"], sz.width);
 		const int py = pixels ? spec.at("y").get<int>() : ctx.resolveY(spec["y"], sz.height);
+		out.targetKind = TargetKind::DirectPoint;
 		out.center = cv::Point(px, py);
-		out.bounds = cv::Rect(px, py, 1, 1);
+		if (!pixels && px == sz.width && spec["x"].get<double>() <= 1.0) --out.center.x;
+		if (!pixels && py == sz.height && spec["y"].get<double>() <= 1.0) --out.center.y;
+		out.bounds = cv::Rect(out.center, cv::Size(1, 1));
 		return out;
 	}
 
@@ -581,6 +590,9 @@ std::optional<MatchResult> recognizeDirect(
 
 std::optional<MatchResult> resolveStepTarget(ExecutionContext& ctx, const nlohmann::json& step)
 {
+	// The selected guard supplies the target unless a distinct recognizer was requested.
+	if (step.contains("when") && (!step.contains("recognizer") || step["recognizer"] == step["when"]))
+		return ctx.lastMatch();
 	if (!step.contains("recognizer") || !step["recognizer"].is_object())
 	{
 		throw std::invalid_argument("Step missing 'recognizer' object");
@@ -608,8 +620,7 @@ ActionResult actionClickCommon(ExecutionContext& ctx, const nlohmann::json& step
 		return ActionResult::timeout();
 	}
 
-	int tx = target->center.x;
-	int ty = target->center.y;
+	cv::Point offset;
 
 	const nlohmann::json* offsetNode = nullptr;
 	if (step.contains("offset") && step["offset"].is_array() && step["offset"].size() >= 2)
@@ -625,14 +636,8 @@ ActionResult actionClickCommon(ExecutionContext& ctx, const nlohmann::json& step
 
 	if (offsetNode && (*offsetNode)[0].is_number() && (*offsetNode)[1].is_number())
 	{
-		tx += static_cast<int>(std::round((*offsetNode)[0].get<double>()));
-		ty += static_cast<int>(std::round((*offsetNode)[1].get<double>()));
-		const cv::Size sz = ctx.screenSize();
-		if (sz.width > 0 && sz.height > 0)
-		{
-			tx = std::clamp(tx, 0, sz.width - 1);
-			ty = std::clamp(ty, 0, sz.height - 1);
-		}
+		offset.x = static_cast<int>(std::round((*offsetNode)[0].get<double>()));
+		offset.y = static_cast<int>(std::round((*offsetNode)[1].get<double>()));
 	}
 
 	const int beforeMs = step.value("beforeDelayMs", 0);
@@ -643,19 +648,9 @@ ActionResult actionClickCommon(ExecutionContext& ctx, const nlohmann::json& step
 
 	for (int i = 0; i < repeat; ++i)
 	{
-		if (mode == "click")
-		{
-			ctx.controller().click(tx, ty);
-		}
-		else if (mode == "doubleClick")
-		{
-			ctx.controller().doubleClick(tx, ty);
-		}
-		else if (mode == "longClick")
-		{
-			const int durationMs = step.value("durationMs", 1000);
-			ctx.controller().longClick(tx, ty, durationMs);
-		}
+		const auto kind = mode == "longClick" ? ClickKind::Long :
+			mode == "doubleClick" ? ClickKind::Double : ClickKind::Single;
+		ctx.clickTarget(*target, step, kind, offset);
 
 		if (i + 1 < repeat && repeatIntervalMs > 0)
 		{
@@ -734,7 +729,7 @@ ActionResult actionSwipe(ExecutionContext& ctx, const nlohmann::json& step, bool
 
 	int durationMs = params.value("durationMs", isDrag ? 500 : 300);
 
-	if (params.contains("jitter") && params["jitter"].is_object())
+	if (ctx.config().humanizeInput && params.contains("jitter") && params["jitter"].is_object())
 	{
 		const auto& j = params["jitter"];
 		const int jx = j.value("x", 0);
@@ -830,7 +825,7 @@ ActionResult actionInputText(ExecutionContext& ctx, const nlohmann::json& step)
 		}
 		if (step.value("click", params.value("click", false)))
 		{
-			ctx.controller().click(target->center.x, target->center.y);
+			ctx.clickTarget(*target, step);
 		}
 	}
 
@@ -904,7 +899,7 @@ ActionResult actionOcr(ExecutionContext& ctx, const nlohmann::json& step)
 	{
 		const int beforeMs = step.value("beforeDelayMs", 0);
 		if (beforeMs > 0 && !ctx.sleepMs(beforeMs)) return ActionResult::failed();
-		ctx.controller().click(target->center.x, target->center.y);
+		ctx.clickTarget(*target, step);
 	}
 
 	const int afterMs = step.value("afterDelayMs", 0);
@@ -1124,6 +1119,7 @@ void registerBuiltinActions(ActionRegistry& registry)
 
 	// Built-in generic actions
 	registry.registerAction("noop", actionNoop);
+	registry.registerAction("goto", navigateToPage);
 	registry.registerAction("click", [](ExecutionContext& ctx, const nlohmann::json& step) {
 		return actionClickCommon(ctx, step, "click");
 	});

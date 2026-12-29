@@ -44,6 +44,12 @@ std::shared_ptr<StopState> getState(const std::string& key)
 }
 } // namespace
 
+void TaskControl::release(const std::string& instanceKey)
+{
+	std::lock_guard<std::mutex> lock(g_statesMutex);
+	g_states.erase(normalizeKey(instanceKey));
+}
+
 void TaskControl::requestStop(const std::string& instanceKey)
 {
 	auto state = getState(instanceKey);

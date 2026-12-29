@@ -33,6 +33,7 @@ from ui.backend import (
     reload_plugins_detailed,
     supported_backends,
 )
+from ui.humanization import HumanizationTab
 from ui.scheduler import normalize_schedule
 from ui.theme import set_button_style
 
@@ -54,6 +55,7 @@ class SettingsDialog(QDialog):
         dev_form = QFormLayout(device_tab)
         dev_form.setSpacing(10)
 
+        self._auto_mode = cfg.get("controlMode", "window").lower()
         self.capture_backend = QComboBox()
         backends = ["auto"] + [b for b in supported_backends() if b != "auto"]
         cur_backend = str(cfg.get("captureBackend", "auto"))
@@ -105,9 +107,6 @@ class SettingsDialog(QDialog):
 
         self.artifacts_dir = QLineEdit(str(cfg.get("artifactsDir", "artifacts")))
 
-        self.humanize_input = QCheckBox("启用拟人化输入（点击偏移与随机耗时微抖动）")
-        self.humanize_input.setChecked(bool(cfg.get("humanizeInput", True)))
-
         self.save_failure_snapshots = QCheckBox("步骤失败时自动保存现场快照 (saveFailureSnapshots)")
         self.save_failure_snapshots.setChecked(bool(cfg.get("saveFailureSnapshots", True)))
 
@@ -117,18 +116,36 @@ class SettingsDialog(QDialog):
         rt_form.addRow("模板基准宽度 (0=不缩放)", self.base_width)
         rt_form.addRow("后台采集帧率 (FPS)", self.capture_fps)
         rt_form.addRow("产物输出目录", self.artifacts_dir)
-        rt_form.addRow("", self.humanize_input)
         rt_form.addRow("", self.save_failure_snapshots)
         rt_form.addRow("", self.debug_shots)
         tabs.addTab(runtime_tab, "运行与图像")
 
-        # ---- Tab 3: OCR ----
+        self.humanization = HumanizationTab(cfg)
+        self.humanize_input = self.humanization.toggle
+
+        def update_motion(backend):
+            supported = backend not in ("adb", "wayland") and not (backend == "auto" and self._auto_mode == "adb")
+            self.humanization.move_before_click.setEnabled(supported)
+
+        self.capture_backend.currentTextChanged.connect(update_motion)
+        update_motion(self.capture_backend.currentText())
+        tabs.addTab(self.humanization, "拟人化")
+
+        # ---- OCR ----
         ocr_tab = QWidget()
         ocr_form = QFormLayout(ocr_tab)
         ocr_form.setSpacing(10)
 
         ocr_cfg = cfg.get("ocr") if isinstance(cfg.get("ocr"), dict) else {}
         self._ocr_cfg = dict(ocr_cfg)
+        self.ocr_backend = QComboBox()
+        for label, backend in (("自动选择", "auto"), ("内置 C++ · PP-OCRv4", "native"), ("外部 TCP 服务", "tcp")):
+            self.ocr_backend.addItem(label, backend)
+        self.ocr_backend.setCurrentIndex(max(0, self.ocr_backend.findData(ocr_cfg.get("backend", "auto"))))
+        ocr_form.addRow("识别引擎", self.ocr_backend)
+        available = engine is not None and hasattr(engine, "native_ocr_available") and engine.native_ocr_available()
+        self.ocr_status = QLabel("内置中文和英文模型已就绪" if available else "未找到内置模型或推理库")
+        ocr_form.addRow("本地资源", self.ocr_status)
         self.ocr_timeout = QSpinBox()
         self.ocr_timeout.setRange(100, 120000)
         self.ocr_timeout.setValue(int(ocr_cfg.get("timeoutMs", 10000)))
@@ -148,7 +165,14 @@ class SettingsDialog(QDialog):
         ocr_form.addRow("OCR 可执行文件", self.ocr_executable)
         ocr_form.addRow("OCR 配置文件", self.ocr_config)
         ocr_form.addRow("", self.ocr_auto_start)
-        tabs.addTab(ocr_tab, "OCR 服务")
+        def update_ocr_fields():
+            for field in (self.ocr_host, self.ocr_port, self.ocr_timeout, self.ocr_executable,
+                          self.ocr_config, self.ocr_auto_start):
+                field.setEnabled(self.ocr_backend.currentData() != "native")
+
+        self.ocr_backend.currentIndexChanged.connect(update_ocr_fields)
+        update_ocr_fields()
+        tabs.addTab(ocr_tab, "OCR 识别")
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -159,7 +183,7 @@ class SettingsDialog(QDialog):
         backend = self.capture_backend.currentText()
         return {
             "captureBackend": backend,
-            "controlMode": "adb" if backend == "adb" else "window",
+            "controlMode": self._auto_mode if backend == "auto" else ("adb" if backend == "adb" else "window"),
             "inputMode": self.input_mode.currentText(),
             "windowName": self.window_name.text().strip(),
             "targetWindowName": self.target_window_name.text().strip(),
@@ -170,10 +194,12 @@ class SettingsDialog(QDialog):
             "captureFps": self.capture_fps.value(),
             "artifactsDir": self.artifacts_dir.text().strip() or "artifacts",
             "humanizeInput": self.humanize_input.isChecked(),
+            "humanization": self.humanization.values(),
             "saveFailureSnapshots": self.save_failure_snapshots.isChecked(),
             "debugSaveScreenshots": self.debug_shots.isChecked(),
             "ocr": {
                 **self._ocr_cfg,
+                "backend": self.ocr_backend.currentData(),
                 "timeoutMs": self.ocr_timeout.value(),
                 "host": self.ocr_host.text().strip() or "127.0.0.1",
                 "port": self.ocr_port.value(),

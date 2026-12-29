@@ -1108,6 +1108,375 @@ void testRetryPolicyAndPersistentWatchdog()
 	std::cout << "[PASS] testRetryPolicyAndPersistentWatchdog\n";
 }
 
+void testScreenTransitions()
+{
+	using namespace ase;
+	const std::string key = "screen-transitions";
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	ActionRegistry registry;
+	int captures = 0, calls = 0, purchase = 0;
+	bool popup = true;
+	ctrl->onCapture = [&] {
+		++captures;
+		return ctrl->frame.clone();
+	};
+	registry.registerRecognizer("mock.check", [&](auto&, const Json& spec, const cv::Mat& frame)
+		-> std::optional<MatchResult> {
+		++calls;
+		assert(!frame.empty());
+		const auto name = spec.at("name").get<std::string>();
+		if (name == "error") throw std::runtime_error("OCR unavailable");
+		if (name == "late") std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		if ((name == "popup" && !popup) || name == "miss") return std::nullopt;
+		return MatchResult{{captures, name == "popup" ? 20 : 30}, {2, 3, 4, 5}, 0.9, name};
+	});
+	registry.registerAction("mock.buy", [&](auto&, const auto&) {
+		++purchase;
+		return ActionResult::succeeded();
+	});
+	TaskEngine engine(ctrl, cfg, key, nullptr, &registry);
+	Json task = Json::parse(R"({
+		"entry":"buy", "vars":{"popup":{"type":"mock.check","name":"popup"}},
+		"steps":{
+			"buy":{"action":"mock.buy","next":["ok"],"exceptions":["blocked","duplicate"],
+			       "timeoutMs":0,"retries":5,"onTimeout":"check","onFailure":"failed"},
+			"blocked":{"action":"click","when":"$vars.popup"},
+			"duplicate":{"action":"noop","when":"$vars.popup"},
+			"ok":{"action":"click","when":{"type":"mock.check","name":"ok"}},
+			"check":{"action":"setVar","key":"route","value":"timeout"},
+			"failed":{"action":"setVar","key":"route","value":"error"}
+		}
+	})");
+	std::vector<std::string> events;
+	EventBus::setCallback(key, [&](const StepEvent& ev) {
+		events.push_back(ev.type);
+		if (ev.type == "step_paused") TaskControl::resume(key);
+	});
+	assert(engine.runTaskJson(task));
+	assert(ctrl->clicks.size() == 1 && ctrl->clicks.back() == cv::Point(1, 20));
+	assert(captures == 1 && calls == 1);
+	assert(std::count(events.begin(), events.end(), "exception_matched") == 1);
+	popup = false;
+	assert(engine.runTaskJson(task));
+	assert(ctrl->clicks.back() == cv::Point(2, 30));
+	assert(captures == 2 && calls == 3); // identical misses shared within the frame only
+	TaskControl::configureDebug(key, {"ok"}, false);
+	assert(engine.runTaskJson(task));
+	assert(captures == 4 && ctrl->clicks.back() == cv::Point(4, 30));
+	TaskControl::resetStop(key);
+	auto& spec = task["steps"]["ok"]["when"];
+	spec["name"] = "miss";
+	assert(engine.runTaskJson(task));
+	assert(engine.context().state()["route"] == "timeout");
+	assert(purchase == 4 && captures == 5);
+	spec["name"] = "error";
+	assert(engine.runTaskJson(task));
+	assert(engine.context().state()["route"] == "error" && purchase == 5);
+	assert(ctrl->clicks.size() == 3);
+	spec["name"] = "ok";
+	task["steps"]["buy"]["next"] = {"ok", "failed"};
+	assert(!engine.runTaskJson(task) && purchase == 5);
+	task["steps"]["buy"]["next"] = {"ok"};
+	task["steps"]["buy"]["exceptions"] = "missing";
+	assert(!engine.runTaskJson(task) && purchase == 5);
+	task["steps"]["buy"]["exceptions"] = "blocked";
+	task["steps"]["buy"]["timeoutMs"] = 5;
+	spec["name"] = "late";
+	assert(engine.runTaskJson(task));
+	assert(engine.context().state()["route"] == "timeout");
+	assert(ctrl->clicks.size() == 3 && purchase == 6);
+	spec["invert"] = true;
+	assert(!engine.runTaskJson(task) && purchase == 6);
+	spec.erase("invert");
+	spec["name"] = "ok";
+	task["steps"]["buy"]["timeoutMs"] = 5000;
+	ctrl->onCapture = [&] {
+		TaskControl::requestStop(key);
+		return ctrl->frame.clone();
+	};
+	assert(!engine.runTaskJson(task));
+	assert(ctrl->clicks.size() == 3);
+	TaskControl::resetStop(key);
+	EventBus::clearCallback(key);
+	std::cout << "[PASS] testScreenTransitions\n";
+}
+
+void testRoundPollingAndWatchdogScope()
+{
+	using namespace ase;
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	auto ocr = std::make_shared<MockOcrEngine>();
+	int captures = 0;
+	ctrl->onCapture = [&] {
+		++captures;
+		if (captures == 2) ocr->cannedResults = {{"ready", 0.98, {10, 20, 30, 40}}};
+		return cv::Mat(100, 100, CV_8UC3, cv::Scalar::all(captures));
+	};
+	TaskEngine engine(ctrl, {}, "round-poll", ocr);
+	auto task = Json::parse(R"({
+		"entry":"start", "watchdogIntervalSteps":1,
+		"watchdogs":[{"onlySteps":"unrelated","recognizer":{"type":"direct","x":1,"y":2}}],
+		"steps":{
+			"start":{"next":["a","b"],"timeoutMs":1000,"intervalMs":10},
+			"a":{"when":{"type":"ocr","text":"other"},"action":"stop","success":false},
+			"b":{"when":{"type":"ocr","text":"ready"},"action":"ocr","saveAs":"result","click":true},
+			"unrelated":{"action":"noop"}
+		}
+	})");
+	assert(engine.runTaskJson(task));
+	assert(captures == 2 && ocr->calls == 2 && engine.context().state()["result"] == "ready");
+	assert(ctrl->clicks.size() == 1 && ctrl->clicks.front() == cv::Point(25, 40));
+	task["watchdogs"][0]["onlySteps"] = "b";
+	assert(engine.runTaskJson(task));
+	assert(ctrl->clicks.size() == 3 && captures == 5);
+	assert(ctrl->clicks.back() == cv::Point(25, 40));
+	task["watchdogs"][0]["onlySteps"] = "unknown";
+	assert(!engine.runTaskJson(task));
+	std::cout << "[PASS] testRoundPollingAndWatchdogScope\n";
+}
+
+void testPageNavigation()
+{
+	using namespace ase;
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	InstanceConfig cfg;
+	cfg.saveFailureSnapshots = false;
+	ActionRegistry registry;
+	registry.registerRecognizer("mock.page", [](auto&, const Json& spec, const cv::Mat& frame)
+		-> std::optional<MatchResult> {
+		if (frame.at<cv::Vec3b>(0,0)[0] != spec.at("id").get<int>()) return std::nullopt;
+		return MatchResult{{1, 2}, {1, 2, 1, 1}, 1.0, "page"};
+	});
+	TaskEngine engine(ctrl, cfg, "pages", nullptr, &registry);
+	auto task = Json::parse(R"({
+		"entry":"go","vars":{"shopButton":{"type":"direct","x":10,"y":11}},
+		"pages":{
+			"home":{"when":{"type":"mock.page","id":1},"links":[
+				{"to":"long","target":{"type":"direct","x":70,"y":11}},
+				{"to":"shop","target":"$vars.shopButton"}]},
+			"long":{"when":{"type":"mock.page","id":2},"links":[
+				{"to":"shop","target":"$vars.shopButton"}]},
+			"shop":{"when":{"type":"mock.page","id":3},"links":[
+				{"to":"home","target":{"type":"direct","x":80,"y":11}},
+				{"to":"item","target":{"type":"direct","x":20,"y":11}}]},
+			"item":{"when":{"type":"mock.page","id":4}},
+			"lost":{"when":{"type":"mock.page","id":5}}
+		},
+		"steps":{"go":{"action":"goto","params":{"page":"item"},"timeoutMs":500,"intervalMs":10}}
+	})");
+	int page = 1, captures = 0;
+	ctrl->onCapture = [&] {
+		++captures;
+		return cv::Mat(100, 100, CV_8UC3, cv::Scalar::all(page));
+	};
+	ctrl->onClick = [&](int x, int) { page = x == 10 ? 3 : 4; };
+	assert(engine.runTaskJson(task));
+	assert(captures == 3 && page == 4);
+	assert((ctrl->clicks == std::vector<cv::Point>{{10,11}, {20,11}}));
+	assert(engine.runTaskJson(task) && ctrl->clicks.size() == 2);
+	// A diverted landing gets its own verified path.
+	page = 1;
+	ctrl->clicks.clear();
+	ctrl->onClick = [&](int x, int) { page = (page == 1) ? 2 : (x == 10 ? 3 : 4); };
+	assert(engine.runTaskJson(task));
+	assert((ctrl->clicks == std::vector<cv::Point>{{10,11}, {10,11}, {20,11}}));
+	page = 5;
+	ctrl->clicks.clear();
+	assert(!engine.runTaskJson(task) && ctrl->clicks.empty());
+	page = 1;
+	task["steps"]["go"]["params"]["maxHops"] = 1;
+	assert(!engine.runTaskJson(task) && ctrl->clicks.size() == 1);
+	page = 1;
+	ctrl->onClick = nullptr;
+	task["steps"]["go"]["timeoutMs"] = 50;
+	task["steps"]["go"]["onTimeout"] = "timeout";
+	task["steps"]["timeout"] = {{"action", "setVar"}, {"key", "stalled"}, {"value", true}};
+	assert(engine.runTaskJson(task));
+	assert(ctrl->clicks.size() == 2 && engine.context().state()["stalled"] == true);
+	task["pages"]["home"]["links"][0]["to"] = "unknown";
+	assert(!engine.runTaskJson(task) && ctrl->clicks.size() == 2);
+	assert(engine.context().pages().empty());
+	std::cout << "[PASS] testPageNavigation\n";
+}
+
+void testSharedProject()
+{
+	using namespace ase;
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	auto ocr = std::make_shared<MockOcrEngine>();
+	TaskEngine engine(ctrl, {}, "shared-project", ocr);
+	ocr->cannedResults = {{"主界面", 1.0, {0, 0, 8, 8}}, {"进入商店", 1.0, {30, 20, 10, 10}}};
+	ctrl->onClick = [&](int, int) {
+		ctrl->frame.setTo(cv::Scalar::all(1));
+		ocr->cannedResults = {{"商品列表", 1.0, {0, 0, 8, 8}}, {"已售罄", 1.0, {30, 20, 10, 10}}};
+	};
+	std::string result;
+	EventBus::setCallback("shared-project", [&](const StepEvent& ev) {
+		if (ev.type == "exception_matched") result = ev.message;
+	});
+	assert(engine.runTaskFile("examples/shop/tasks/inspect.json"));
+	assert(result == "soldOut" && ctrl->clicks.size() == 1 && ctrl->clicks.front() == cv::Point(35, 25));
+	assert(ocr->calls == 2);
+	assert(engine.context().pages().empty());
+	assert(engine.context().defaults().empty());
+	EventBus::clearCallback("shared-project");
+	std::cout << "[PASS] testSharedProject\n";
+}
+
+void testWatchdogDuringTransition()
+{
+	using namespace ase;
+	auto ctrl = std::make_shared<MockController>(cv::Mat::zeros(100, 100, CV_8UC3));
+	TaskEngine engine(ctrl, {}, "waiting");
+	int frames = 0;
+	ctrl->onCapture = [&] { ++frames; return ctrl->frame.clone(); };
+	ctrl->onClick = [&](int, int) { ctrl->frame.setTo(cv::Scalar::all(255)); };
+	auto task = Json::parse(R"({
+		"entry":"start", "watchdogIntervalSteps":0,
+		"watchdogs":[{"onlySteps":"start","pollMs":50,"recognizer":{"type":"direct","x":22,"y":33}}],
+		"steps":{
+			"start":{"action":"keyPress","key":"a","next":"done","timeoutMs":500,"intervalMs":10},
+			"done":{"when":{"type":"pixel","points":[{"x":2,"y":3,"rgb":[255,255,255]}]}},
+			"redirect":{"action":"setVar","key":"redirect","value":true}
+		}
+	})");
+	assert(engine.runTaskJson(task));
+	assert(frames == 2 && ctrl->clicks.size() == 1 && ctrl->keysPressed.size() == 1);
+	ctrl->frame.setTo(cv::Scalar::all(0));
+	task["watchdogs"][0]["next"] = "redirect";
+	assert(engine.runTaskJson(task));
+	assert(frames == 3 && engine.context().state()["redirect"] == true);
+	ctrl->frame.setTo(cv::Scalar::all(0));
+	task["watchdogs"][0]["action"] = "stop";
+	task["watchdogs"][0]["success"] = false;
+	assert(!engine.runTaskJson(task));
+	assert(frames == 4 && ctrl->keysPressed.size() == 3);
+	std::cout << "[PASS] testWatchdogDuringTransition\n";
+}
+
+void testHumanization()
+{
+	using Json = nlohmann::json;
+	auto cfg = ase::InstanceConfig::fromJson({
+		{"controlMode", "window"}, {"humanization", {
+			{"maxOffsetPx", 64}, {"pauseMs", {0, 0}}, {"doubleGapMs", {20, 20}},
+			{"durationPercent", 25}, {"curvePercent", 20}
+		}}
+	});
+	const auto& profile = cfg.humanization;
+	assert(ase::InstanceConfig::fromJson(cfg.toJson()).humanization.toJson() == profile.toJson());
+	assert(profile.maxOffsetPx == 64 && profile.holdMs.low == 30);
+	for (const auto& invalid : std::vector<Json>{
+		Json::array(), {{"holdMs", {90, 10}}}, {{"pauseMs", {-1, 0}}}, {{"maxOffsetPx", true}},
+		{{"trajectory", "invalid"}}, {{"moveBeforeClick", 1}},
+		{{"durationPercent", 1.2}}, {{"typingMs", {2}}}, {{"curvePercent", 21}},
+		{{"maxOffsetPx", 18446744073709551615ULL}}})
+	{
+		bool rejected = false;
+		try { ase::Humanization::fromJson(invalid); }
+		catch (const std::invalid_argument&) { rejected = true; }
+		assert(rejected);
+	}
+	const cv::Size screen(100, 50);
+	const cv::Rect bounds(92, 48, 8, 2);
+	for (int i = 0; i < 500; ++i)
+	{
+		assert(bounds.contains(profile.landing({96, 49}, bounds, screen)));
+		assert(profile.landing({0, 0}, {0, 0, 1, 1}, screen) == cv::Point(0, 0));
+		assert(cv::Rect(0, 0, 100, 50).contains(profile.landing({99, 0}, {}, screen)));
+		const int hold = profile.duration(1000, true);
+		const int swipe = profile.duration(400, false);
+		assert(hold >= 1000 && hold <= 1250 && swipe >= 300 && swipe <= 500);
+		const auto path = ase::swipePath({0, 0}, {99, 0}, screen, 20, &profile);
+		assert(path.front() == cv::Point(0, 0) && path.back() == cv::Point(99, 0));
+		for (const auto& pt : path) assert(cv::Rect(0, 0, 100, 50).contains(pt));
+	}
+	auto mdn = ase::Humanization::fromJson({{"trajectory", "mousecrack"}});
+	assert(mdn.toJson()["trajectory"] == "mousecrack");
+	const auto plan = ase::planSwipe({0, 10}, {80, 10}, screen, 8, &mdn);
+	assert(plan.offset(0, 257).count() == 0 && plan.offset(8, 257).count() == 257000);
+	for (int i = 1; i <= 8; ++i) assert(plan.offset(i, 257) > plan.offset(i - 1, 257));
+	const auto line = ase::swipePath({0, 10}, {80, 10}, screen, 8, nullptr);
+	for (int i = 0; i <= 8; ++i) assert(line[i] == cv::Point(i * 10, 10));
+
+	auto inner = std::make_unique<MockController>(cv::Mat::zeros(screen, CV_8UC3));
+	auto* mock = inner.get();
+	auto cached = std::make_shared<ase::CachedController>(std::move(inner), "gestures", 250, profile);
+	auto ocr = std::make_shared<MockOcrEngine>();
+	ocr->cannedResults = {{"tiny", 1.0, {99, 49, 1, 1}}};
+	ase::TaskEngine engine(cached, cfg, "gestures", ocr);
+	auto task = singleStep({{"action", "click"}, {"recognizer", {{"type", "ocr"}, {"text", "tiny"}}}});
+	assert(engine.runTaskJson(task));
+	assert(mock->clicks.back() == cv::Point(99, 49));
+	auto& step = task["steps"]["start"];
+	step["recognizer"] = {{"type", "direct"}, {"box", {10, 12, 30, 40}}, {"random", true}};
+	step["preciseClick"] = true;
+	assert(engine.runTaskJson(task));
+	assert(mock->clicks.back() == cv::Point(20, 26));
+	step["recognizer"] = {{"type", "direct"}, {"x", 1.0}, {"y", 1.0}};
+	assert(engine.runTaskJson(task));
+	assert(mock->clicks.back() == cv::Point(99, 49));
+	step.erase("preciseClick");
+	step["offset"] = {-20, -15};
+	assert(engine.runTaskJson(task));
+	assert(mock->clicks.back() == cv::Point(79, 34));
+	cached->doubleClick(40, 30);
+	assert(mock->clicks.size() == 6 && mock->clicks[4] == mock->clicks[5]);
+	mock->onClick = [](int, int) {
+		ase::TaskControl::pause("gestures");
+		ase::TaskControl::resume("gestures");
+	};
+	bool interrupted = false;
+	try { cached->doubleClick(40, 30); }
+	catch (const std::runtime_error&) { interrupted = true; }
+	assert(interrupted && mock->clicks.size() == 7);
+	mock->onClick = {};
+	mock->clicks.clear();
+	step.erase("offset");
+	step["recognizer"] = {{"type", "direct"}, {"box", {5, 8, 40, 42}}};
+	step["repeat"] = 20;
+	step["repeatIntervalMs"] = 0;
+	assert(engine.runTaskJson(task));
+	assert(mock->clicks.size() == 20);
+	for (const auto& p : mock->clicks) assert(cv::Rect(5, 8, 36, 35).contains(p));
+	step["recognizer"]["random"] = false;
+	assert(engine.runTaskJson(task));
+	assert(mock->clicks.back() == cv::Point(22, 25));
+	ase::TaskControl::release("gestures");
+	std::cout << "[PASS] testHumanization\n";
+}
+
+void testPointerProtection()
+{
+	struct Pointer : MockController
+	{
+		using MockController::MockController;
+		std::optional<cv::Point> pointerOrigin(std::optional<cv::Point> previous) override { return previous; }
+		int motions = 0;
+		void movePointer(cv::Point) override
+		{
+			++motions;
+			ase::TaskControl::requestStop("pointer");
+		}
+	};
+	auto profile = ase::Humanization::fromJson(nlohmann::json::parse(R"({
+		"moveBeforeClick":true, "pauseMs":[0,0], "maxOffsetPx":0
+	})"));
+	assert(ase::Humanization::fromJson(profile.toJson()).toJson() == profile.toJson());
+	auto inner = std::make_unique<Pointer>(cv::Mat::zeros(200, 400, CV_8UC3));
+	auto* mock = inner.get();
+	ase::CachedController device(std::move(inner), "pointer", 250, profile);
+	device.click(4, 40);
+	assert(mock->clicks.size() == 1 && mock->motions == 0);
+	bool interrupted = false;
+	try { device.click(260, 40); }
+	catch (const std::runtime_error&) { interrupted = true; }
+	assert(interrupted && mock->motions == 1 && mock->clicks.size() == 1);
+	ase::TaskControl::release("pointer");
+}
+
 void testProjectJsonFilesValid()
 {
 	for (const char* path : { "configs/config.example.json", "tasks/self_check.json", "tasks/start.json", "tasks/JieJieKa.json" })
@@ -1141,6 +1510,13 @@ int main()
 	testWatchdogDefaultsAndFailure();
 	testOcrCache();
 	testRetryPolicyAndPersistentWatchdog();
+	testScreenTransitions();
+	testRoundPollingAndWatchdogScope();
+	testPageNavigation();
+	testSharedProject();
+	testWatchdogDuringTransition();
+	testHumanization();
+	testPointerProtection();
 	testProjectJsonFilesValid();
 	std::cout << "All AutoScriptEngine tests passed!\n";
 	return 0;

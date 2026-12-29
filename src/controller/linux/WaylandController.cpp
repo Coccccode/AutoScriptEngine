@@ -317,63 +317,50 @@ cv::Mat WaylandController::captureScreen()
 
 void WaylandController::click(int x, int y)
 {
-	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
-	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
+	const int cx = x;
+	const int cy = y;
 
 	runYdotool({ "mousemove", "--absolute", "-x", std::to_string(cx), "-y", std::to_string(cy) });
 	runYdotool({ "click", "0xC0" });
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
+	if (!m_config.humanizeInput) std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
 
 void WaylandController::doubleClick(int x, int y)
 {
 	click(x, y);
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(80, 180) : 100));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? m_config.humanization.doubleGapMs.sample() : 100));
 	click(x, y);
 }
 
 void WaylandController::longClick(int x, int y, int durationMs)
 {
-	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
-	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
-	const int dur = std::max(100, durationMs + (m_config.humanizeInput ? Random::rangeInt(-80, 80) : 0));
+	const int cx = x;
+	const int cy = y;
+	const int dur = std::max(100, durationMs);
 
 	runYdotool({ "mousemove", "--absolute", "-x", std::to_string(cx), "-y", std::to_string(cy) });
 	runYdotool({ "click", "0x40" });
 	std::this_thread::sleep_for(std::chrono::milliseconds(dur));
 	runYdotool({ "click", "0x80" });
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
+	if (!m_config.humanizeInput) std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
 
 void WaylandController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 {
 
-	constexpr int steps = 16;
-	std::vector<cv::Point> path;
-	if (m_config.humanizeInput)
-	{
-		path = Random::humanizedSwipePath(x1, y1, x2, y2, steps);
-	}
-	else
-	{
-		path.reserve(static_cast<std::size_t>(steps + 1));
-		for (int i = 0; i <= steps; ++i)
-		{
-			const double t = static_cast<double>(i) / static_cast<double>(steps);
-			path.emplace_back(
-				static_cast<int>(x1 + (x2 - x1) * t),
-				static_cast<int>(y1 + (y2 - y1) * t));
-		}
-	}
+	const int steps = std::clamp(durationMs / 10, 4, 16);
+	const auto plan = planSwipe({x1, y1}, {x2, y2}, screenSize(), steps,
+		m_config.humanizeInput ? &m_config.humanization : nullptr);
+	const auto& path = plan.path;
 
-	const int stepDelay = std::max(8, durationMs / steps);
 	runYdotool({ "mousemove", "--absolute", "-x", std::to_string(path.front().x), "-y", std::to_string(path.front().y) });
 	runYdotool({ "click", "0x40" });
 	try
 	{
+		const auto start = std::chrono::steady_clock::now();
 		for (std::size_t i = 1; i < path.size(); ++i)
 		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
+			std::this_thread::sleep_until(start + plan.offset(i, std::max(steps, durationMs)));
 			runYdotool({ "mousemove", "--absolute", "-x", std::to_string(path[i].x), "-y", std::to_string(path[i].y) });
 		}
 	}
@@ -383,7 +370,7 @@ void WaylandController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 		throw;
 	}
 	runYdotool({ "click", "0x80" });
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
+	if (!m_config.humanizeInput) std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
 
 void WaylandController::drag(int x1, int y1, int x2, int y2, int durationMs)

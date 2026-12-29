@@ -562,13 +562,27 @@ cv::Mat Win32WindowController::captureScreen()
 	return captureByGdi(m_targetHwnd);
 }
 
+std::optional<cv::Point> Win32WindowController::pointerOrigin(std::optional<cv::Point> previous)
+{
+	if (m_config.inputMode != "send_input") return previous;
+	POINT point{};
+	if (!GetCursorPos(&point) || !ScreenToClient(m_targetHwnd, &point)) return std::nullopt;
+	return cv::Point(point.x, point.y);
+}
+
+void Win32WindowController::movePointer(cv::Point p)
+{
+	if (!isConnected()) throw std::runtime_error("Window disconnected");
+	if (m_config.inputMode == "send_input") sendMouseInputAtClient(p.x, p.y, 0);
+	else dispatchWindowMessage(WM_MOUSEMOVE, 0, MAKELPARAM(p.x, p.y));
+}
+
 void Win32WindowController::click(int x, int y)
 {
 	if (!isConnected()) throw std::runtime_error("Window disconnected");
-	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
-	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
-	const int holdMs = m_config.humanizeInput ? Random::rangeInt(30, 80) : 30;
-	const int postMs = m_config.humanizeInput ? Random::rangeInt(50, 140) : 40;
+	const int cx = x;
+	const int cy = y;
+	const int holdMs = m_config.humanizeInput ? m_config.humanization.holdMs.sample() : 30;
 
 	if (m_config.inputMode == "send_input")
 	{
@@ -583,23 +597,22 @@ void Win32WindowController::click(int x, int y)
 		std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
 		dispatchWindowMessage(WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(postMs));
+	if (!m_config.humanizeInput) std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
 
 void Win32WindowController::doubleClick(int x, int y)
 {
 	click(x, y);
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(80, 180) : 100));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? m_config.humanization.doubleGapMs.sample() : 100));
 	click(x, y);
 }
 
 void Win32WindowController::longClick(int x, int y, int durationMs)
 {
 	if (!isConnected()) throw std::runtime_error("Window disconnected");
-	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
-	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.8, 5) : 0);
-	const int dur = std::max(100, durationMs + (m_config.humanizeInput ? Random::rangeInt(-80, 80) : 0));
-	const int postMs = m_config.humanizeInput ? Random::rangeInt(50, 140) : 40;
+	const int cx = x;
+	const int cy = y;
+	const int dur = std::max(100, durationMs);
 
 	if (m_config.inputMode == "send_input")
 	{
@@ -614,38 +627,24 @@ void Win32WindowController::longClick(int x, int y, int durationMs)
 		std::this_thread::sleep_for(std::chrono::milliseconds(dur));
 		dispatchWindowMessage(WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(postMs));
+	if (!m_config.humanizeInput) std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
 
 void Win32WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 {
 	if (!isConnected()) throw std::runtime_error("Window disconnected");
-	constexpr int steps = 24;
-	const int stepDelay = std::max(8, durationMs / steps);
-
-	std::vector<cv::Point> path;
-	if (m_config.humanizeInput)
-	{
-		path = Random::humanizedSwipePath(x1, y1, x2, y2, steps);
-	}
-	else
-	{
-		path.reserve(static_cast<std::size_t>(steps + 1));
-		for (int i = 0; i <= steps; ++i)
-		{
-			const double t = static_cast<double>(i) / static_cast<double>(steps);
-			path.emplace_back(
-				static_cast<int>(x1 + (x2 - x1) * t),
-				static_cast<int>(y1 + (y2 - y1) * t));
-		}
-	}
+	const int steps = std::clamp(durationMs / 10, 4, 48);
+	const auto plan = planSwipe({x1, y1}, {x2, y2}, screenSize(), steps,
+		m_config.humanizeInput ? &m_config.humanization : nullptr);
+	const auto& path = plan.path;
 
 	if (m_config.inputMode == "send_input")
 	{
 		sendMouseInputAtClient(path.front().x, path.front().y, MOUSEEVENTF_LEFTDOWN);
+		const auto start = std::chrono::steady_clock::now();
 		for (std::size_t i = 1; i < path.size(); ++i)
 		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
+			std::this_thread::sleep_until(start + plan.offset(i, std::max(steps, durationMs)));
 			sendMouseInputAtClient(path[i].x, path[i].y, 0);
 		}
 		sendMouseInputAtClient(path.back().x, path.back().y, MOUSEEVENTF_LEFTUP);
@@ -654,14 +653,15 @@ void Win32WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs
 	{
 		dispatchWindowMessage(WM_ACTIVATE, MAKEWPARAM(WA_ACTIVE, 0), 0);
 		dispatchWindowMessage(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(path.front().x, path.front().y));
+		const auto start = std::chrono::steady_clock::now();
 		for (std::size_t i = 1; i < path.size(); ++i)
 		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
+			std::this_thread::sleep_until(start + plan.offset(i, std::max(steps, durationMs)));
 			dispatchWindowMessage(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(path[i].x, path[i].y));
 		}
 		dispatchWindowMessage(WM_LBUTTONUP, 0, MAKELPARAM(path.back().x, path.back().y));
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
+	if (!m_config.humanizeInput) std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
 
 void Win32WindowController::drag(int x1, int y1, int x2, int y2, int durationMs)
@@ -747,7 +747,7 @@ void Win32WindowController::inputText(const std::string& text)
 			inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
 
 			if (SendInput(2, inputs, sizeof(INPUT)) != 2) throw std::runtime_error("SendInput failed");
-			std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(12, 35) : 5));
+			std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? m_config.humanization.typingMs.sample() : 5));
 		}
 	}
 	else
@@ -756,7 +756,7 @@ void Win32WindowController::inputText(const std::string& text)
 		for (wchar_t ch : wide)
 		{
 			dispatchWindowMessage(WM_CHAR, static_cast<WPARAM>(ch), 1);
-			std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(12, 35) : 5));
+			std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? m_config.humanization.typingMs.sample() : 5));
 		}
 	}
 }

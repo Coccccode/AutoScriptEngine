@@ -1,0 +1,24 @@
+{
+  "$schema": "../../schemas/task.schema.json",
+  "schemaVersion": 2,
+  "name": "弹窗恢复后核对库存",
+  "project": "project.json",
+  "entry": "open",
+  "steps": {
+    "open": {
+      "action": "goto",
+      "params": {"page": "shop"},
+      "next": "ready",
+      "exceptions": ["notice", "soldOut"]
+    },
+    "notice": {
+      "action": "click",
+      "when": {"type": "ocr", "text": "关闭公告"},
+      "recovery": {"mode": "resume", "maxAttempts": 1},
+      "onFailure": "manual"
+    },
+    "ready": {"action": "log", "when": "$vars.available", "message": "库存已确认"},
+    "soldOut": {"action": "log", "when": "$vars.soldOut", "message": "商品已售罄"},
+    "manual": {"action": "stop", "success": false, "message": "公告未消失，请人工检查"}
+  }
+}

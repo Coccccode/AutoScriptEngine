@@ -19,6 +19,8 @@
 namespace ase
 {
 
+class ScreenRound;
+
 class TaskEngine
 {
 public:
@@ -27,7 +29,7 @@ public:
 		InstanceConfig config = {},
 		std::string instanceKey = "default",
 		std::shared_ptr<IOcrEngine> ocrEngine = nullptr,
-		ActionRegistry* localRegistry = nullptr);
+		ActionRegistry* localRegistry = nullptr, bool localOnly = false);
 
 	// Load and execute a v2 workflow JSON file
 	bool runTaskFile(
@@ -69,6 +71,8 @@ private:
 		std::string name;
 		nlohmann::json spec;
 		int cooldownMs = 2000;
+		int pollMs = 0;
+		std::chrono::steady_clock::time_point nextPoll{};
 		int priority = 0;
 		int triggers = 0;
 		int maxTriggers = 0;
@@ -80,7 +84,7 @@ private:
 		const std::string& taskName,
 		const std::string& currentStepId,
 		std::vector<ActiveWatchdog>& watchdogs,
-		std::vector<std::string>& redirect);
+		std::vector<std::string>& redirect, ScreenRound* round = nullptr);
 
 	static constexpr int kMaxNestingDepth = 16;
 	static constexpr int kDefaultMaxIterations = 2000;
@@ -91,6 +95,7 @@ private:
 	InstanceConfig m_config;
 	std::string m_instanceKey;
 	ActionRegistry* m_localRegistry = nullptr;
+	bool m_localOnly = false;
 	std::unique_ptr<ExecutionContext> m_context;
 	std::vector<nlohmann::json> m_globalWatchdogs;
 	int m_watchdogIntervalSteps = 5;

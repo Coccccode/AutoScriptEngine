@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "ase/IController.hpp"
+#include "ase/CachedController.hpp"
 #include "ase/Types.hpp"
 
 namespace ase
@@ -22,7 +22,9 @@ struct WindowInfo
 class ControllerFactory
 {
 public:
-	static std::unique_ptr<IController> create(const InstanceConfig& config);
+	// Use the same instance key as TaskEngine for cache invalidation and pause/stop.
+	static std::unique_ptr<CachedController> create(const InstanceConfig& config,
+		const std::string& instanceKey = "");
 	static std::vector<WindowInfo> listWindows(const std::string& targetChildClass = "");
 	static std::vector<std::string> supportedBackends();
 };

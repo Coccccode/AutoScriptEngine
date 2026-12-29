@@ -10,6 +10,7 @@ namespace ase
 class TaskControl
 {
 public:
+	static void release(const std::string& instanceKey);
 	static void requestStop(const std::string& instanceKey = "default");
 	static void requestStopAll();
 	static void resetStop(const std::string& instanceKey = "default");

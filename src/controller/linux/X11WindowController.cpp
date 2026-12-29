@@ -474,10 +474,37 @@ cv::Mat X11WindowController::captureScreen()
 	return bgr;
 }
 
+std::optional<cv::Point> X11WindowController::pointerOrigin(std::optional<cv::Point> previous)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	if (useBackgroundSendEventLocked()) return previous;
+	X11ErrorGuard guard;
+	Window root{}, child{};
+	int rx{}, ry{}, x{}, y{};
+	unsigned mask{};
+	if (!XQueryPointer(m_display, m_window, &root, &child, &rx, &ry, &x, &y, &mask) || guard.hadError())
+		return std::nullopt;
+	return cv::Point(x, y);
+}
+
+void X11WindowController::movePointer(cv::Point p)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	int rx{}, ry{};
+	if (!clientToRootLocked(p.x, p.y, rx, ry)) throw std::runtime_error("X11 target unavailable");
+	if (useBackgroundSendEventLocked())
+		sendMotionEventLocked(p.x, p.y, rx, ry, 0);
+	else
+	{
+		if (!XTestFakeMotionEvent(m_display, -1, rx, ry, CurrentTime)) throw std::runtime_error("XTest input failed");
+		XFlush(m_display);
+	}
+}
+
 void X11WindowController::click(int x, int y)
 {
-	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
-	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
+	const int cx = x;
+	const int cy = y;
 	int rx = 0, ry = 0;
 	bool bgMode = false;
 	{
@@ -496,7 +523,7 @@ void X11WindowController::click(int x, int y)
 			XFlush(m_display);
 		}
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(30, 80) : 30));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? m_config.humanization.holdMs.sample() : 30));
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) throw std::runtime_error("X11 display unavailable");
@@ -510,21 +537,21 @@ void X11WindowController::click(int x, int y)
 			XFlush(m_display);
 		}
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
+	if (!m_config.humanizeInput) std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
 
 void X11WindowController::doubleClick(int x, int y)
 {
 	click(x, y);
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(80, 180) : 100));
+	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? m_config.humanization.doubleGapMs.sample() : 100));
 	click(x, y);
 }
 
 void X11WindowController::longClick(int x, int y, int durationMs)
 {
-	const int cx = x + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
-	const int cy = y + (m_config.humanizeInput ? Random::gaussianOffset(1.5, 4) : 0);
-	const int dur = std::max(100, durationMs + (m_config.humanizeInput ? Random::rangeInt(-80, 80) : 0));
+	const int cx = x;
+	const int cy = y;
+	const int dur = std::max(100, durationMs);
 	int rx = 0, ry = 0;
 	bool bgMode = false;
 	{
@@ -557,7 +584,7 @@ void X11WindowController::longClick(int x, int y, int durationMs)
 			XFlush(m_display);
 		}
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
+	if (!m_config.humanizeInput) std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
 
 void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
@@ -573,26 +600,12 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 		bgMode = useBackgroundSendEventLocked();
 	}
 
-	constexpr int steps = 24;
-	const int stepDelay = std::max(8, durationMs / steps);
+	const int steps = std::clamp(durationMs / 10, 4, 48);
+	const auto plan = planSwipe({x1, y1}, {x2, y2}, screenSize(), steps,
+		m_config.humanizeInput ? &m_config.humanization : nullptr);
+	const auto& clientPath = plan.path;
 	const int offX = rx1 - x1;
 	const int offY = ry1 - y1;
-	std::vector<cv::Point> clientPath;
-	if (m_config.humanizeInput)
-	{
-		clientPath = Random::humanizedSwipePath(x1, y1, x2, y2, steps);
-	}
-	else
-	{
-		clientPath.reserve(static_cast<std::size_t>(steps + 1));
-		for (int i = 0; i <= steps; ++i)
-		{
-			const double t = static_cast<double>(i) / static_cast<double>(steps);
-			clientPath.emplace_back(
-				static_cast<int>(x1 + (x2 - x1) * t),
-				static_cast<int>(y1 + (y2 - y1) * t));
-		}
-	}
 
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
@@ -611,9 +624,10 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 		}
 	}
 
+	const auto start = std::chrono::steady_clock::now();
 	for (std::size_t i = 1; i < clientPath.size(); ++i)
 	{
-		std::this_thread::sleep_for(std::chrono::milliseconds(stepDelay));
+		std::this_thread::sleep_until(start + plan.offset(i, std::max(steps, durationMs)));
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_display) throw std::runtime_error("X11 display unavailable");
 		const auto& pt = clientPath[i];
@@ -642,7 +656,7 @@ void X11WindowController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 			XFlush(m_display);
 		}
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(50, 140) : 40));
+	if (!m_config.humanizeInput) std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
 
 void X11WindowController::drag(int x1, int y1, int x2, int y2, int durationMs)
@@ -777,7 +791,7 @@ void X11WindowController::inputText(const std::string& text)
 			}
 		}
 
-		std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? Random::rangeInt(12, 35) : 8));
+		std::this_thread::sleep_for(std::chrono::milliseconds(m_config.humanizeInput ? m_config.humanization.typingMs.sample() : 8));
 	}
 }
 

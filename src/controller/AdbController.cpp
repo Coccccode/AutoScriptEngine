@@ -647,10 +647,10 @@ cv::Mat AdbController::captureScreen()
 
 void AdbController::click(int x, int y)
 {
-	const int cx = x + (m_humanize ? Random::gaussianOffset(1.5, 4) : 0);
-	const int cy = y + (m_humanize ? Random::gaussianOffset(1.5, 4) : 0);
+	const int cx = x;
+	const int cy = y;
 	sendShellCommand("input tap " + std::to_string(cx) + " " + std::to_string(cy));
-	std::this_thread::sleep_for(std::chrono::milliseconds(m_humanize ? Random::rangeInt(50, 150) : 50));
+	if (!m_humanize) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
 void AdbController::doubleClick(int x, int y)
@@ -662,24 +662,24 @@ void AdbController::doubleClick(int x, int y)
 
 void AdbController::longClick(int x, int y, int durationMs)
 {
-	const int cx = x + (m_humanize ? Random::gaussianOffset(1.5, 4) : 0);
-	const int cy = y + (m_humanize ? Random::gaussianOffset(1.5, 4) : 0);
-	const int dur = std::max(100, durationMs + (m_humanize ? Random::rangeInt(-80, 80) : 0));
+	const int cx = x;
+	const int cy = y;
+	const int dur = std::max(100, durationMs);
 	std::ostringstream oss;
 	oss << "input swipe " << cx << " " << cy << " " << cx << " " << cy << " " << dur;
 	const bool viaPersistent = sendShellCommand(oss.str());
-	const int extraDelay = m_humanize ? Random::rangeInt(50, 150) : 50;
-	std::this_thread::sleep_for(std::chrono::milliseconds((viaPersistent ? dur : 0) + extraDelay));
+	const int extraDelay = m_humanize ? 0 : 50;
+	std::this_thread::sleep_for(std::chrono::milliseconds((viaPersistent ? static_cast<long long>(dur) : 0) + extraDelay));
 }
 
 void AdbController::swipe(int x1, int y1, int x2, int y2, int durationMs)
 {
-	const int dur = std::max(50, durationMs + (m_humanize ? Random::rangeInt(-50, 50) : 0));
+	const int dur = std::max(50, durationMs);
 	std::ostringstream oss;
 	oss << "input swipe " << x1 << " " << y1 << " " << x2 << " " << y2 << " " << dur;
 	const bool viaPersistent = sendShellCommand(oss.str());
-	const int extraDelay = m_humanize ? Random::rangeInt(100, 250) : 80;
-	std::this_thread::sleep_for(std::chrono::milliseconds((viaPersistent ? dur : 0) + extraDelay));
+	const int extraDelay = m_humanize ? 0 : 80;
+	std::this_thread::sleep_for(std::chrono::milliseconds((viaPersistent ? static_cast<long long>(dur) : 0) + extraDelay));
 }
 
 void AdbController::drag(int x1, int y1, int x2, int y2, int durationMs)

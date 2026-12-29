@@ -82,6 +82,7 @@ InstanceConfig InstanceConfig::fromJson(const nlohmann::json& j)
 	if (j.contains("ocr") && j["ocr"].is_object())
 	{
 		const auto& ocr = j["ocr"];
+		cfg.ocrBackend = ocr.value("backend", cfg.ocrBackend);
 		cfg.ocrHost = ocr.value("host", cfg.ocrHost);
 		cfg.ocrTimeoutMs = std::clamp(ocr.value("timeoutMs", cfg.ocrTimeoutMs), 100, 120000);
 		cfg.ocrPort = ocr.value("port", cfg.ocrPort);
@@ -103,6 +104,7 @@ InstanceConfig InstanceConfig::fromJson(const nlohmann::json& j)
 	cfg.debugSaveScreenshots = j.value("debugSaveScreenshots", cfg.debugSaveScreenshots);
 	cfg.saveFailureSnapshots = j.value("saveFailureSnapshots", cfg.saveFailureSnapshots);
 	cfg.humanizeInput = j.value("humanizeInput", cfg.humanizeInput);
+	if (j.contains("humanization")) cfg.humanization = Humanization::fromJson(j.at("humanization"));
 	cfg.artifactsDir = j.value("artifactsDir", cfg.artifactsDir);
 	cfg.taskFile = j.value("taskFile", cfg.taskFile);
 	cfg.runTaskName = j.value("runTaskName", cfg.runTaskName);
@@ -151,6 +153,7 @@ nlohmann::json InstanceConfig::toJson() const
 		{ "deviceSerial", deviceSerial },
 		{ "adbPersistentShell", adbPersistentShell },
 		{ "ocr", {
+			{ "backend", ocrBackend },
 			{ "host", ocrHost },
 			{ "port", ocrPort },
 			{ "timeoutMs", ocrTimeoutMs },
@@ -163,6 +166,7 @@ nlohmann::json InstanceConfig::toJson() const
 		{ "debugSaveScreenshots", debugSaveScreenshots },
 		{ "saveFailureSnapshots", saveFailureSnapshots },
 		{ "humanizeInput", humanizeInput },
+		{ "humanization", humanization.toJson() },
 		{ "artifactsDir", artifactsDir },
 		{ "taskFile", taskFile },
 		{ "runTaskName", runTaskName }

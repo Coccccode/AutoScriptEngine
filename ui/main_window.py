@@ -1576,11 +1576,17 @@ class MainWindow(QMainWindow):
             return
 
         step_dict = dict(steps[step_id])
+        try:
+            from tools.validate_tasks import merge_project
+            task = merge_project(item.task_data, TASKS_DIR / item.task_file)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "项目读取失败", str(exc))
+            return
         if not self._save_for_run(item):
             return
         self.test_step_btn.setEnabled(False)
         self._append_log(f"[INFO] 正在测试步骤: {step_id} ...", instance=item.name)
-        vars_dict = item.task_data.get("vars") if isinstance(item.task_data.get("vars"), dict) else {}
+        vars_dict = task.get("vars") if isinstance(task.get("vars"), dict) else {}
 
         cfg_path = item.config_path
 
@@ -1697,6 +1703,16 @@ class MainWindow(QMainWindow):
                     variables = json.dumps(ev.get("variables", {}), indent=2, ensure_ascii=False)
                     self._step_items[step_id].setToolTip("暂停时的变量\n" + variables[:4096])
             self._rebuild_pill_bar()
+        elif ev_type in ("transition_matched", "exception_matched", "transition_timeout", "transition_failed"):
+            label = {"transition_matched": "正常分支", "exception_matched": "局部异常",
+                     "transition_timeout": "等待分支超时", "transition_failed": "分支识别失败"}[ev_type]
+            self._append_log(f"[{label}] {step_id or '入口'} → {message} · {elapsed} ms", instance=instance_name)
+            return
+        elif ev_type in ("recovery_started", "recovery_exhausted"):
+            label = "异常恢复" if ev_type == "recovery_started" else "恢复次数已用尽"
+            self._append_log(f"[{label}] {message} → {step_id} · {ev.get('action')} · 第 {ev.get('attempt')} 次",
+                             instance=instance_name)
+            return
         elif ev_type == "step_retry":
             self._append_log(f"[RETRY] {step_id} · {message} 后第 {ev.get('attempt')} 次尝试", instance=instance_name)
         elif ev_type == "watchdog_triggered":

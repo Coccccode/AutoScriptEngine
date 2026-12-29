@@ -1,0 +1,18 @@
+{
+  "$schema": "../../schemas/project.schema.json",
+  "defaults": {"timeoutMs": 5000, "intervalMs": 250},
+  "vars": {
+    "homeTitle": {"type": "ocr", "text": "主界面"},
+    "shopTab": {"type": "ocr", "text": "进入商店"},
+    "shopTitle": {"type": "ocr", "text": "商品列表"},
+    "soldOut": {"type": "ocr", "text": "已售罄"},
+    "available": {"type": "ocr", "text": "有库存"}
+  },
+  "pages": {
+    "home": {
+      "when": "$vars.homeTitle",
+      "links": [{"to": "shop", "target": "$vars.shopTab"}]
+    },
+    "shop": {"when": "$vars.shopTitle"}
+  }
+}

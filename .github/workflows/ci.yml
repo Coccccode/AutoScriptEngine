@@ -47,6 +47,9 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install "pybind11>=2.13.0" "PySide6-Essentials>=6.7.0" "pyinstaller>=6.11,<7"
 
+      - name: Prepare native OCR runtime and models
+        run: python3 tools/prepare_ocr.py
+
       - name: Configure CMake
         run: |
           cmake -S . -B build \
@@ -141,6 +144,9 @@ jobs:
           "OpenCV_DIR=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append
           $dll.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append
           "OPENCV_BIN_DIR=$($dll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Prepare native OCR runtime and models
+        run: python tools/prepare_ocr.py
 
       - name: Configure CMake (MSVC x64)
         shell: pwsh

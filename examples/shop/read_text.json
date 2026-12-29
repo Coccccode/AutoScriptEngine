@@ -1,0 +1,10 @@
+{
+  "$schema": "../../schemas/task.schema.json",
+  "schemaVersion": 2,
+  "project": "project.json",
+  "name": "内置 OCR 中文自检",
+  "entry": "read",
+  "steps": {
+    "read": {"action": "ocr", "recognizer": "$vars.shopTab", "timeoutMs": 0, "saveAs": "result"}
+  }
+}

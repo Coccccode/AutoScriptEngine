@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(AutoScriptEngine VERSION 2.0.0 LANGUAGES CXX)
+project(AutoScriptEngine VERSION 2.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,10 @@ set(ASE_CORE_SOURCES
     src/core/Logger.cpp
     src/core/EventBus.cpp
     src/core/Random.cpp
+    src/core/Humanization.cpp
+    src/core/TrajectoryModel.cpp
+    src/core/Mousecrack.cpp
+    src/core/OnnxRuntime.cpp
     src/core/TaskControl.cpp
     src/core/FrameCache.cpp
     src/core/ExecutionContext.cpp
@@ -40,9 +44,13 @@ set(ASE_CORE_SOURCES
     src/controller/CaptureService.cpp
     src/controller/ControllerFactory.cpp
     src/vision/Vision.cpp
+    src/ocr/NativeOcr.cpp
     src/ocr/PaddleOcrClient.cpp
     src/engine/ActionRegistry.cpp
     src/engine/BuiltinActions.cpp
+    src/engine/Recovery.cpp
+    src/engine/PageNavigator.cpp
+    src/engine/ScreenDecision.cpp
     src/engine/TaskEngine.cpp
 )
 
@@ -75,6 +83,7 @@ target_link_libraries(ase_core
     PUBLIC
         ${OpenCV_LIBS}
         Threads::Threads
+        ${CMAKE_DL_LIBS}
 )
 
 if(WIN32)
@@ -121,7 +130,7 @@ if(ASE_BUILD_PYTHON)
     endif()
 
     if(Python3_FOUND AND pybind11_FOUND)
-        pybind11_add_module(autoscript_engine src/python/PyBridge.cpp)
+        pybind11_add_module(autoscript_engine src/python/PyBridge.cpp src/python/Replay.cpp)
         target_link_libraries(autoscript_engine PRIVATE ase_core)
         set_target_properties(autoscript_engine PROPERTIES
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -157,4 +166,43 @@ if(ASE_BUILD_TESTS)
     endif()
     add_test(NAME ase_unit_tests COMMAND ase_tests)
     set_tests_properties(ase_unit_tests PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
+# Single writer for shared native OCR assets, including multi-config builds.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/ocr/ch_PP-OCRv4_rec_infer.onnx")
+    set(ocr_target_dir "${CMAKE_CURRENT_BINARY_DIR}")
+    if(CMAKE_CONFIGURATION_TYPES)
+        string(APPEND ocr_target_dir "/$<CONFIG>")
+    endif()
+    file(GLOB ocr_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/ocr/*")
+    set(cursor_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cursor")
+    file(SHA256 "${cursor_dir}/model.onnx" cursor_hash)
+    if(NOT cursor_hash STREQUAL "72a01a9d72aef7ac202d5317bef5f45188332684200ff3af8e7ee5bd1e6ede1e")
+        message(FATAL_ERROR "Unexpected cursor trajectory model")
+    endif()
+    file(SHA256 "${cursor_dir}/mousecrack/step.onnx" mousecrack_hash)
+    if(NOT mousecrack_hash STREQUAL "8765ccb817babd8abeaea809632f42a49a5a948ada7ecb04568df3004ed48e32")
+        message(FATAL_ERROR "Unexpected Mousecrack Standard model")
+    endif()
+    add_custom_target(ase_ocr_assets
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${cursor_dir}" "${ocr_target_dir}/third_party/cursor"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${ocr_target_dir}/vendor/ocr"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ocr_files} "${ocr_target_dir}/vendor/ocr"
+        VERBATIM)
+    foreach(binary ase_cli ase_tests ase_x11_tests)
+        if(TARGET ${binary})
+            add_dependencies(${binary} ase_ocr_assets)
+        endif()
+    endforeach()
+    if(TARGET autoscript_engine AND CMAKE_CONFIGURATION_TYPES)
+        add_custom_command(TARGET autoscript_engine POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${cursor_dir}" "$<TARGET_FILE_DIR:autoscript_engine>/third_party/cursor"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:autoscript_engine>/vendor/ocr"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ocr_files}
+                "$<TARGET_FILE_DIR:autoscript_engine>/vendor/ocr" VERBATIM)
+    endif()
+    if(TARGET ase_cli AND ASE_BUILD_TESTS)
+        add_test(NAME ase_native_ocr COMMAND ase_cli --ocr-check)
+        add_test(NAME ase_native_trajectory COMMAND ase_cli --trajectory-check)
+    endif()
 endif()
