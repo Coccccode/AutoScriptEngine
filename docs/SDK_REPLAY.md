@@ -68,7 +68,7 @@ print(read_text("examples/shop/enter.png"))
 ```
 
 - `goto`、`wait`、`click`、`then` 自动串联线性步骤。后续传入的命名参数沿用 JSON 字段。复杂分支用 `step("ID", "动作", next=..., exceptions=...)` 明确连线。
-- `Workflow.load(path)` 和 `Workflow.from_dict(data, source=path)` 都可以读取任务。`validate()` 返回错误与警告，`build()` 合并共享项目并校验，`save(path)` 保留项目引用。
+- `Workflow.load(path)` 和 `Workflow.from_dict(data, source=path)` 都可以读取任务。`validate()` 返回错误与警告，`build()` 合并共享项目并校验，`save(path)` 保留项目引用。Windows 跨盘或跨共享目录另存时，SDK 会在新任务旁创建独立的项目副本。例如，保存为 `copy.json` 时会生成 `copy.project.json`。原项目的后续修改不会同步到副本。如果副本已存在，SDK 会报错并保留现有文件。
 - `flow.run(config="configs/local/config.json", log=print)` 会向配置指定的真实设备发送输入。调用前核对目标和任务。插件动作可在回调内调用 `ctx.goto("shop", max_hops=5, timeout_ms=5000)`，返回是否成功到达。
 - `read_text(path_or_bytes)` 调用 C++ 内置模型，接受文件路径、PNG 或 JPEG 字节。结果包含 `text`、`score` 和 `bounds`。
 - `flow.replay(recording, timeout_ms=30000)` 只使用虚拟控制器。结果包含 `ok`、`error`、`frames_used`、`steps`、`inputs`、`detected`、`events` 和 `logs`。

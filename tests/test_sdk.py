@@ -67,6 +67,30 @@ class SdkTests(unittest.TestCase):
         self.assertEqual(result.inputs, [{"frame": 1, "action": "click", "args": [350, 230]}])
         self.assertEqual(result.frames_used, 3)
 
+    def test_save_project_across_drives(self):
+        task = Workflow.load(SHOP)
+        original = task.build()
+        dest = self.path / "nested" / "copy.json"
+        snapshot = dest.with_suffix(".project.json")
+        with patch("ase_sdk.os.path.relpath", side_effect=ValueError("different drives")):
+            with patch("ase_sdk._save", side_effect=OSError("write failed")), self.assertRaises(OSError):
+                task.save(dest)
+            self.assertFalse(snapshot.exists())
+            self.assertEqual(task.source, SHOP)
+            snapshot.write_bytes(b"existing project")
+            with self.assertRaises(FileExistsError):
+                task.save(dest)
+            self.assertEqual(snapshot.read_bytes(), b"existing project")
+            self.assertFalse(dest.exists())
+            snapshot.unlink()
+            task.save(dest)
+        fresh = Workflow.load(dest)
+        self.assertEqual(fresh.data["project"], "copy.project.json")
+        self.assertEqual(fresh.build(), original)
+        self.assertEqual(snapshot.read_bytes(), (SHOP.parents[1] / "project.json").read_bytes())
+        fresh.save(self.path / "same-drive.json")
+        self.assertEqual(fresh.data["project"], "nested/copy.project.json")
+
     def test_exact_replay_ignores_gesture_randomization(self):
         task = (Workflow().click({"type": "direct", "box": [10, 20, 30, 40], "random": True})
                 .then("swipe", params={"from": [10, 20], "to": [40, 50], "durationMs": 150,

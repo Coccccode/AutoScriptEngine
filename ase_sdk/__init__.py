@@ -224,9 +224,28 @@ class Workflow:
         path = Path(path).absolute()
         self.build()
         data = deepcopy(self.data)
-        if "project" in data:
-            data["project"] = Path(os.path.relpath(self.source.parent / data["project"], path.parent)).as_posix()
-        _save(path, data)
+        created_project = None
+        try:
+            if "project" in data:
+                project = self.source.parent / data["project"]
+                try:
+                    relative = os.path.relpath(project, path.parent)
+                except ValueError:
+                    # Windows cannot express a relative path across drives or UNC shares.
+                    # Keep the project separate and never replace an existing project.
+                    snapshot = path.with_suffix(".project.json")
+                    contents = project.read_bytes()
+                    snapshot.parent.mkdir(parents=True, exist_ok=True)
+                    with snapshot.open("xb") as out:
+                        created_project = snapshot
+                        out.write(contents)
+                    relative = snapshot.name
+                data["project"] = Path(relative).as_posix()
+            _save(path, data)
+        except Exception:
+            if created_project is not None:
+                created_project.unlink(missing_ok=True)
+            raise
         self.source, self.data = path, data
 
     def run(self, config: PathLike, *, entry: str = "", log: Callable[[str], None] | None = None) -> bool:
